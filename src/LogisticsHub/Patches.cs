@@ -673,62 +673,17 @@ namespace LogisticsHub
         }
     }
 
-    /// <summary>
-    /// 老存档的卡槽扩容。
-    ///
-    /// <c>StationComponent.Import</c> 是按存档里写的长度重建 <c>storage</c> 数组的
-    /// （0.6.x 建的老站只有 10 格）。而站体窗口会铺 <see cref="C.ManualSlots"/> 个卡槽、
-    /// 右侧采矿列按 <c>[AutoSlotStart, MaxItemKinds)</c> 找自动矿，
-    /// 一旦 storage 只有 10 格：
-    ///   · 后 4 个卡槽永远不刷新（显示别人/空的残留数据）；
-    ///   · <c>StationDrill.AutoFill</c> 的自动段起点 10 越界，自动矿完全不工作。
-    /// 所以读档后立刻把数组补齐到 MaxItemKinds，新增的格子按「空槽 + 满容量」初始化。
-    /// 之后 Export 写的是新长度，存档自然升级。
-    /// </summary>
-    [HarmonyPatch(typeof(StationComponent), "Import")]
-    internal static class Patch_StationStorageGrow
-    {
-        private static bool _logged;
-
-        private static void Postfix(StationComponent __instance)
-        {
-            try
-            {
-                StationStore[] st = __instance.storage;
-                if (st == null || st.Length >= C.MaxItemKinds)
-                    return;
-
-                var bigger = new StationStore[C.MaxItemKinds];
-                System.Array.Copy(st, bigger, st.Length);
-                int cap = C.MaxItemCount +
-                          (GameMain.history != null ? GameMain.history.remoteStationExtraStorage : 0);
-                // 右列（自动矿）的容量跟矿物利用等级走，左列（手动）保持原版满容量。
-                int autoCap = MiningTech.AutoSlotCap(
-                    GameMain.history != null ? GameMain.history.remoteStationExtraStorage : 0);
-                for (int i = st.Length; i < bigger.Length; i++)
-                {
-                    bigger[i].itemId = 0;
-                    bigger[i].count = 0;
-                    bigger[i].max = i >= C.AutoSlotStart ? autoCap : cap;
-                    bigger[i].localLogic = ELogisticStorage.None;
-                    bigger[i].remoteLogic = ELogisticStorage.None;
-                }
-                __instance.storage = bigger;
-
-                if (!_logged)
-                {
-                    _logged = true;
-                    Plugin.Log.LogInfo("老存档卡槽扩容: " + st.Length + " → " + C.MaxItemKinds +
-                                       "（1~" + C.ManualSlots + " 手动 / " +
-                                       (C.AutoSlotStart + 1) + "~" + C.MaxItemKinds + " 自动矿）");
-                }
-            }
-            catch (Exception e)
-            {
-                Plugin.Log.LogWarning("卡槽扩容失败（保持原长度）: " + e.Message);
-            }
-        }
-    }
+    // 【0.9.44】老存档的卡槽扩容（原 Patch_StationStorageGrow）已搬到 StationSlots.cs。
+    //
+    // 原来的实现挂在 StationComponent.Import 后缀上，有两个致命缺陷：
+    //   ① 只扩 storage，没扩 priorityLocks —— 原版 DetermineDispatch 拿格子下标索引
+    //      priorityLocks，只要锁数组短于卡槽就必抛 IndexOutOfRangeException；
+    //   ② StationComponent.Import 跑的时候 entityPool 还没导完，判不出「这个站是谁的」，
+    //      于是存档里所有原版星际物流运输站也被一起扩成了 20 格
+    //      （界面只有 10 个 storageUI → 显示 10 个卡槽，窗口却按 20 行撑高）。
+    //
+    // 现在改为在 PlanetFactory.Import 后缀做整星巡检（Patch_FactoryImportRepair）：
+    // 能判归属 —— 本站补到 20 格（storage + priorityLocks 一起），别的站按锁的长度还原。
 
     /// <summary>
     /// StationComponent.UpdateNeeds：把「本站要什么」写进 <c>needs[]</c>（传送带进货用）。

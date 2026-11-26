@@ -226,6 +226,11 @@ namespace LogisticsHub
                 rig.Age += dt;
                 live++;
 
+                // 【0.9.44】卡槽自愈：storage 与 priorityLocks 都必须到 MaxItemKinds。
+                // 读档巡检（Patch_FactoryImportRepair）已经走过一遍，这里兜住
+                // 「蓝图粘贴 / 运行期新建 / 别的路径漏掉」的情况；代价是两个 int 比较。
+                StationSlots.Ensure(sc);
+
                 // 底座钻孔：先算出「能不能工作（电网 / 地热自供电）/ 地热多强」，
                 // 采矿与护盾都依赖它；地热同时会往站点能量池里充电。
                 StationDrill.Tick(factory, sc, ed.pos, ed.rot, dt);
@@ -635,11 +640,12 @@ namespace LogisticsHub
                 if (plasmaCount > 0)
                     Plugin.Log.LogInfo("塔顶武器: " + plasmaCount + " 座换成原版磁化电浆炮（只打空中/太空目标），" +
                                        "基座 " + (n - plasmaCount) + " 座仍是高频激光塔（只打地面）；" +
-                                       "监控范围：基座 " + C.TurretRange.ToString("0") + " m / 塔顶 " +
-                                       SpaceRange().ToString("0") +
-                                       " m（0.9.43 起塔顶射程按原版磁化电浆炮 prefab 口径，" +
-                                       "不再写死 600 m）—— 黑雾只有进入对应范围才会被锁定攻击" +
-                                       "（0.9.40 起含太空黑雾舰队；中继站默认不打，见配置 Turret/AttackRelay）");
+                                       "警戒范围（0.9.47 起全部读原版 prefab）：基座对地 " +
+                                       GroundRange().ToString("0") + " m / 塔顶对空 " +
+                                       AirRange().ToString("0") + " m / 塔顶对太空 " +
+                                       SpaceRange().ToString("0") + " m —— " +
+                                       "黑雾只有进入对应范围才会被锁定攻击，且空中目标必须在站址切平面以上" +
+                                       "（中继站默认不打，见配置 Turret/AttackRelay）");
 
                 // 光柱本体：原版黑雾中继站自带的那段特效网格（StationBeam 负责搬过来）。
                 // 不用 Graphics.DrawMesh，也不塞进建筑 prefab —— 普通 MeshRenderer ，
@@ -800,13 +806,21 @@ namespace LogisticsHub
             EnemyData[] pool = factory.enemyPool;
             int n = 0;
             int cursor = Mathf.Min(pool.Length, factory.enemyCursor);
-            float rg = C.TurretRange;
-            // 【0.9.43】塔顶射程不再写死：读原版磁化电浆炮 prefab 的 turretSpaceAttackRange
-            // （0.10.35 = 6500 m）。0.9.40 的 600 m 只有原版 1/10，轨道上的黑雾舰队根本够不到。
+            // 【0.9.47】两个圈都改读原版 prefab（见 GroundRange / AirRange）：
+            //   · 基座 4 座 = 高频激光塔 → 原版激光塔自己的对地射程；
+            //   · 塔顶 18 座 = 磁化电浆炮 → 原版电浆炮自己的对空射程。
+            // 0.9.40~0.9.46 基座写死 140；塔顶更离谱 —— 把「太空射程 6500 m」直接当成
+            // 对空射程用，在半径只有 200 m 的行星上等于整个空域无差别锁定。
+            float rg = GroundRange();
+            float ra = AirRange();
             float rgs = SpaceRange();
             // 坐标合法性上限：地面目标在行星半径量级；星区目标换算到行星本地后最远也就
             // 射程量级。0.9.40 写死 6000，射程提到 6500 后会把近轨道目标误杀，这里跟着放宽。
             float lim = Mathf.Max(6000f, rgs * 1.5f);
+            // 站址的「上」：行星本地坐标以球心为原点，origin 的方向就是当地天顶。
+            Vector3 up = origin.sqrMagnitude > 1e-6f ? origin.normalized : Vector3.up;
+            // 【0.9.48】行星半径：地面圈必须按**地表弧长**量，不能拿切平面弦长当距离。
+            float pr = factory.planet != null ? factory.planet.realRadius : 200f;
 
             for (int i = 1; i < cursor; i++)
             {
@@ -819,14 +833,60 @@ namespace LogisticsHub
                 if (Mathf.Abs(p.x) > lim || Mathf.Abs(p.z) > lim || Mathf.Abs(p.y) > lim)
                     continue;
 
-                float height = p.y - origin.y;
-                // 「空中目标」的判定和原版炮塔同一口径：TurretComponent.IsAirEnemy()
-                // 就是 protoId == 8129 || 8130（黑雾的飞行单位）；另外补一条高度兜底，
-                // 免得别的 mod 的飞行单位漏掉。
-                bool air = e.protoId == 8129 || e.protoId == 8130 || height >= C.PlasmaAirHeight;
-                float r = air ? rgs : rg;
-                float d2 = (p - origin).sqrMagnitude;
-                if (d2 > r * r)
+                // 【0.9.47 修「塔顶武器会打地面」】
+                // 旧口径 height = p.y - origin.y 根本不是在量高度：行星本地坐标里 y 只是
+                // 一条普通坐标轴，只有站在南北极时它才近似天顶。站点在赤道上时，同一高度、
+                // 正东 100 m 的**地面**黑雾 y 差就有 100 → height >= 95 判成「空中」，
+                // 塔顶电浆炮于是跑去打地面目标（玩家报的就是这个）。
+                // 正确做法：把位移分解到「天顶 / 切平面」两个方向 ——
+                //   · alt = v·up  径向高度（正 = 在站址上方）
+                // 这一条与站点在赤道还是两极完全无关：up 取的是站址自己的天顶方向，
+                // 不是世界 y 轴。0.9.47 起北/南极、赤道、任意纬度都用同一套判定。
+                Vector3 v = p - origin;
+                float alt = Vector3.Dot(v, up);
+
+                // 「空中目标」与原版 TurretComponent.IsAirEnemy() 同一口径：
+                // protoId 8129 / 8130 = 黑雾飞行单位；再留一条径向高度兜底给别的 mod，
+                // 免得它们自定义的飞行单位全被当成地面。地形起伏（±50 m）不会误判。
+                bool air = e.protoId == 8129 || e.protoId == 8130 || alt >= C.PlasmaAirHeight;
+
+                // 【0.9.48 修「警戒圈明显比标称的大」】距离分两个口径：
+                //   · 地面目标 → 沿地表的**弧长** arc = R·θ（θ = 站址天顶与目标方向的夹角）。
+                //     这才是玩家眼里的「走过去还有多远」，也与「半径 r 米的警戒圈」字面一致；
+                //   · 空中目标 → 直线距离 |v|（飞行单位不在球面上，没有弧长可言）。
+                // 0.9.40~0.9.47 一律用切平面弦长 sqrt(|v|²−alt²)：在半径 200 m 的行星上
+                // 它把 **155 m** 的地面距离量成 140 m，圈越大偏得越多（弦长 = R·sinθ < R·θ）。
+                float arc;
+                if (air)
+                {
+                    arc = v.magnitude;
+                }
+                else
+                {
+                    float pl = p.magnitude;
+                    float cosA = pl > 1e-4f ? Vector3.Dot(up, p / pl) : 1f;
+                    arc = pr * Mathf.Acos(Mathf.Clamp(cosA, -1f, 1f));
+                }
+
+                float r = air ? ra : rg;
+
+                // 视界 / 地下：
+                //   · 空中目标必须在地平线以上（alt ≥ −3 m）—— 否则就是隔着行星 / 穿地开火；
+                //   · 地面目标与「同弧长处的球面」比：球面在 arc 米外本来就低 arc²/(2R)
+                //     （140 m 处低 49 m），这是正常曲率；再低 12 m 以上才是真的沉进地里
+                //     或跑到了行星背面 —— 旧代码用 alt ≥ −max(r,95) 放得太宽，
+                //     行星正背面的目标 horiz² 会退化成 ~0，被当成「就在正下方」。
+                if (air)
+                {
+                    if (alt < -3f)
+                        continue;
+                }
+                else if (alt < -(arc * arc) / (2f * pr) - 12f)
+                {
+                    continue;
+                }
+
+                if (arc > r)
                     continue;
 
                 AddTgt(buf, ref n, new Tgt
@@ -834,8 +894,8 @@ namespace LogisticsHub
                     Id = i,
                     Pos = p,
                     Air = air,
-                    Height = height,
-                    Dist2 = d2,
+                    Height = alt,
+                    Dist2 = v.sqrMagnitude,
                 });
             }
 
@@ -847,9 +907,9 @@ namespace LogisticsHub
             EnemyData[] spool = sector.enemyPool;
             int scur = Mathf.Min(spool.Length, sector.enemyCursor);
             float radius = factory.planet != null ? factory.planet.realRadius : 200f;
-            Vector3 originDir = origin.normalized;
+            Vector3 originDir = up;
 
-            int hiveCount = 0, inRange = 0;
+            int hiveCount = 0, inRange = 0, badCoord = 0, sunk = 0;
             float nearD2 = float.MaxValue, nearAlt = 0f;
 
             for (int i = 1; i < scur; i++)
@@ -894,13 +954,19 @@ namespace LogisticsHub
                 Vector3 p = (Vector3)lf;
                 if (p.sqrMagnitude < 1e-4f || Mathf.Abs(p.x) > lim ||
                     Mathf.Abs(p.z) > lim || Mathf.Abs(p.y) > lim)
+                {
+                    badCoord++;
                     continue;
+                }
 
                 // 高度按「离地表的径向距离」算（星区敌人的 pos 是行星本地坐标，
                 // 不能像地面敌人那样只比 y 轴）。
                 float alt = p.magnitude - radius;
                 if (alt < -5f)
-                    continue;                       // 已沉进行星体（降落/回收中），不追
+                {
+                    sunk++;                         // 已沉进行星体（降落/回收中），不追
+                    continue;
+                }
 
                 float d2 = (p - origin).sqrMagnitude;
                 if (d2 < nearD2)
@@ -933,27 +999,88 @@ namespace LogisticsHub
                 });
             }
 
-            LogSpaceScan(scur, hiveCount, inRange, nearD2, nearAlt, rgs);
+            LogSpaceScan(scur, hiveCount, inRange, badCoord, sunk, nearD2, nearAlt, rgs);
             return n;
         }
 
         /// <summary>
-        /// 【0.9.43】塔顶电浆炮的太空监控范围，直接取原版磁化电浆炮 prefab 的
-        /// <c>turretSpaceAttackRange</c>（0.10.35 = 6500 m）。
+        /// 【0.9.47】三个警戒圈一次性读齐，读不到才退回 <see cref="C"/> 里的常量。
         ///
-        /// 为什么不能写死：0.9.40 拍了个 600 m，而原版
-        /// <c>TurretComponent.CheckTargetValidBeforeShoot</c> 对星区目标用的是
-        /// <c>spaceAttackRange²</c>；黑雾舰队在行星轨道上 1000~6000 m 就开始对地轰炸
-        /// （<c>EnemyUnitComponent</c> 的轨道炮击），600 m 的圈永远够不到 ——
-        /// 实机上就是「塔顶武器完全不会攻击太空黑雾」。
-        /// 原版电浆炮（<c>ETurretType.Plasma</c>）只有一种，扫 LDB 取最大值即可，
-        /// 语言 / ID 变动都不受影响；读不到时退回 <see cref="C.TurretRangeSpace"/>。
+        /// 口径照原版 <c>TurretComponent</c>：
+        ///   · 行星本地目标（地面 / 空中）→ <c>prefabDesc.turretMaxAttackRange</c>
+        ///     （<c>Search_Laser</c> / <c>Search_Plasma</c> 与 <c>CheckEnemyIsInAttackRange</c>
+        ///     行星分支全程只用这一个值）；
+        ///   · 星区目标（母巢舰队 / 中继站）→ <c>prefabDesc.turretSpaceAttackRange</c>
+        ///     （<c>CheckTargetValidBeforeShoot</c> 的星区分支）。
+        ///
+        /// **地面圈从外壳往外量**（【0.9.48】）：原版高频激光塔对地只有 **40 m**，那是
+        /// 「炮塔 → 圈边」的距离；本站 4 座激光装在半径 43 m 的外壳上，所以
+        /// 地面圈 = 43 + 40 = **83 m**，按**地表弧长**量。
+        /// 0.9.40~0.9.47 是 40 × 3.5 = 140 m：从轴线量、还按切平面弦长比，
+        /// 在半径 200 m 的行星上等于让玩家看着敌人在 155 m 外就挨打 —— 而且那时目标
+        /// 已经沉到切平面下 47 m（越过地平线），这就是「离得还远就开火」的来源。
+        /// 塔顶对空仍按 <see cref="C.TurretRangeScale"/> 放大（140 × 3.5 = 490 m，按直线距离量）。
+        /// 太空射程**不缩放**：6500 m 是轨道口径，本来就覆盖整颗行星。
+        ///
+        /// 0.9.43 只把「太空」那一档改成了读 prefab，行星这一档还写着死数 140；
+        /// 而塔顶的「对空」干脆借用了太空档（6500 m）—— 在半径 200 m 的行星上等于
+        /// 全空域锁定，这正是玩家看到的「警戒范围不对」。
         /// </summary>
+        private static void EnsureRanges()
+        {
+            if (_rangesReady)
+                return;
+            _rangesReady = true;
+
+            float g = PrefabTurretRange(ETurretType.Laser, false);
+            float a = PrefabTurretRange(ETurretType.Plasma, false);
+            float s = PrefabTurretRange(ETurretType.Plasma, true);
+
+            _groundRange = g > 0f ? C.TurretHullRadius + g : C.TurretRange;
+            _airRange = a > 0f ? a * C.TurretRangeScale : C.TurretRangeAir;
+            _spaceRange = s > 0f ? s : C.TurretRangeSpace;
+
+            if (_rangeLogged)
+                return;
+            _rangeLogged = true;
+            Plugin.Log.LogInfo("炮塔警戒范围: 基座激光(对地)=" + _groundRange.ToString("0") + " m" +
+                               "（外壳 " + C.TurretHullRadius.ToString("0") + " m + 原版激光塔 " +
+                               g.ToString("0") + " m，按**地表弧长**量） / " +
+                               "塔顶电浆(对空)=" + _airRange.ToString("0") + " m" +
+                               "（原版磁化电浆炮 " + a.ToString("0") + " m × " +
+                               C.TurretRangeScale.ToString("0.##") + "，按直线距离量） / " +
+                               "星区(太空)=" + _spaceRange.ToString("0") + " m" +
+                               "（同一 prefab 的 turretSpaceAttackRange，不缩放）；" +
+                               "地面目标必须在地平线上；空中目标必须在站址天顶以上");
+        }
+
+        /// <summary>基座激光塔（对地）警戒圈。</summary>
+        private static float GroundRange()
+        {
+            EnsureRanges();
+            return _groundRange;
+        }
+
+        /// <summary>塔顶电浆炮（对空）警戒圈 —— 行星本地目标，不含太空。</summary>
+        private static float AirRange()
+        {
+            EnsureRanges();
+            return _airRange;
+        }
+
+        /// <summary>塔顶电浆炮的太空警戒圈（星区敌人）。</summary>
         private static float SpaceRange()
         {
-            if (_spaceRange > 0f)
-                return _spaceRange;
+            EnsureRanges();
+            return _spaceRange;
+        }
 
+        /// <summary>
+        /// 扫 <c>LDB.items</c> 取某一类原版炮塔的射程上限，读不到返回 0（调用方决定兜底）。
+        /// 不写死 item id：语言 / ID 变动都不受影响；同类型有多件时取最大值。
+        /// </summary>
+        private static float PrefabTurretRange(ETurretType type, bool space)
+        {
             float v = 0f;
             try
             {
@@ -965,9 +1092,21 @@ namespace LogisticsHub
                         ItemProto it = items[i];
                         if (it == null || it.prefabDesc == null || !it.prefabDesc.isTurret)
                             continue;
-                        if (it.prefabDesc.turretType != ETurretType.Plasma)
+                        ETurretType tt = it.prefabDesc.turretType;
+                        // 【0.9.48】磁化电浆炮在 LDB 里有 Plasma / LocalPlasma 两个类型：
+                        // 只按 Plasma 扫会拿到 0（那一个只填了 turretSpaceAttackRange），
+                        // 行星本地那份在 LocalPlasma 上 —— 实测值 140 m。两个都收。
+                        if (type == ETurretType.Plasma)
+                        {
+                            if (tt != ETurretType.Plasma && tt != ETurretType.LocalPlasma)
+                                continue;
+                        }
+                        else if (tt != type)
+                        {
                             continue;
-                        float r = it.prefabDesc.turretSpaceAttackRange;
+                        }
+                        float r = space ? it.prefabDesc.turretSpaceAttackRange
+                                        : it.prefabDesc.turretMaxAttackRange;
                         if (r > v)
                             v = r;
                     }
@@ -975,24 +1114,18 @@ namespace LogisticsHub
             }
             catch (Exception e)
             {
-                Plugin.Log.LogWarning("读取原版电浆炮射程失败: " + e.Message);
+                Plugin.Log.LogWarning("读取原版炮塔射程失败（" + type + "）: " + e.Message);
             }
 
-            if (v < 100f)
-                v = C.TurretRangeSpace;
-            _spaceRange = v;
-
-            if (!_rangeLogged)
-            {
-                _rangeLogged = true;
-                Plugin.Log.LogInfo("塔顶射程: 太空 " + v.ToString("0") + " m（原版磁化电浆炮 prefab 的 " +
-                                   "turretSpaceAttackRange，与原版 Search_Plasma 同一口径）/ 基座 " +
-                                   C.TurretRange.ToString("0") + " m 只打地面");
-            }
+            if (v < 5f)
+                v = 0f;                 // 没读到 / 异常值 → 交给调用方用兜底常量
             return v;
         }
 
+        private static float _groundRange;
+        private static float _airRange;
         private static float _spaceRange;
+        private static bool _rangesReady;
         private static bool _rangeLogged;
 
         /// <summary>
@@ -1000,9 +1133,11 @@ namespace LogisticsHub
         /// 5 s 一条。用于实机确认「塔顶到底看没看见太空黑雾」：
         /// 池 = 星区 enemyCursor；母巢目标 = originAstroId 属于母巢的条目；
         /// 最近 = 换算到行星本地后离站最近的目标；进入范围 = 通过视界 + 射程过滤的数量。
+        /// 【0.9.47】「最近=无」时按原因分开写（坐标越限 / 沉进地表 / 真的没有），
+        /// 原来一律写「超出行星本地坐标范围」，会把「目标在轨道上太低」误报成换算问题。
         /// </summary>
-        private static void LogSpaceScan(int poolCursor, int hiveCount, int inRange,
-                                         float nearD2, float nearAlt, float range)
+        private static void LogSpaceScan(int poolCursor, int hiveCount, int inRange, int badCoord,
+                                         int sunk, float nearD2, float nearAlt, float range)
         {
             if (hiveCount <= 0)
                 return;
@@ -1012,11 +1147,17 @@ namespace LogisticsHub
                 return;
             _spaceLogT = now;
 
-            string nearText = !near
-                ? "超出行星本地坐标范围"
-                : Mathf.Sqrt(nearD2).ToString("0") + " m（离地 " + nearAlt.ToString("0") + " m）";
+            string nearText;
+            if (near)
+                nearText = Mathf.Sqrt(nearD2).ToString("0") + " m（离地 " + nearAlt.ToString("0") + " m）";
+            else if (badCoord > 0)
+                nearText = "无（" + badCoord + " 个换算后不在行星本地范围）";
+            else if (sunk > 0)
+                nearText = "无（" + sunk + " 个已沉进行星体）";
+            else
+                nearText = "无";
             Plugin.Log.LogInfo("星区扫描: 池=" + poolCursor + " 母巢目标=" + hiveCount +
-                               " 最近=" + nearText + " 塔顶射程=" + range.ToString("0") +
+                               " 最近=" + nearText + " 塔顶太空射程=" + range.ToString("0") +
                                " m 进入范围=" + inRange);
         }
 
@@ -1165,30 +1306,10 @@ namespace LogisticsHub
                     rig.TargetEnemy[t] = tg.Id;
                     rig.Lock[t] = 0f;            // 换目标就重新计时
                 }
-                else
-                {
-                    // 同一目标连续锁定这么久还没被击毁 → 大概率打不动（无敌/护盾/别的 mod 的怪），
-                    // 拉黑 C.TurretGiveUpHold 秒再挑别的，别死磕。
-                    rig.Lock[t] += dt;
-                    if (rig.Lock[t] > C.TurretGiveUpSeconds)
-                    {
-                        rig.Lock[t] = 0f;
-                        IgnoreAdd(rig, tg.Id, tg.AstroId);
-                        LaserStop(rig, t);
-                        rig.TargetEnemy[t] = -1;
-                        rig.ScanTimer = 0f;
-                        SweepOne(rig, t, dt);
-                        if (!_giveUpLogged)
-                        {
-                            _giveUpLogged = true;
-                            Plugin.Log.LogInfo("炮塔目标放弃: enemyId=" + tg.Id +
-                                               " 连续锁定 " + C.TurretGiveUpSeconds.ToString("0") +
-                                               "s 仍未击毁（判定为打不动的目标），拉黑 " +
-                                               C.TurretGiveUpHold.ToString("0") + "s 后重新选目标");
-                        }
-                        continue;
-                    }
-                }
+                // 【0.9.47】「打不动就放」的计时挪到真正打出弹/射线之后（见 NoteShot）：
+                // 0.9.24 起这里是无条件 += dt，站内电量不足一发都打不出去时，8 s 后
+                // 照样把目标拉黑 6 s —— 日志里那条「连续锁定 8s 仍未击毁」其实是
+                // 「一发都没打出去」。现在只有真开火才累计，饿电只会让它干等，不会误拉黑。
 
                 Vector3 lp = rig.Root.transform.InverseTransformPoint(tg.Pos);
                 Vector3 d = lp - rig.Turret[t].localPosition;
@@ -1278,11 +1399,13 @@ namespace LogisticsHub
                     // （池为空 / 目标已出池）时才退回即时结算。
                     ShotResult shot = PlasmaShot(factory, sc, rig, t, tg, dmg);
                     if (shot == ShotResult.NoAmmo)
-                        continue;
+                        continue;                      // 没电：这一发没打出去，不计「连续开火」
                     if (shot == ShotResult.Failed)
                         Fire(factory, tg.Id, tg.AstroId, dmg);
                     else
                         LogPlasmaDamage(dmg);
+                    if (NoteShot(rig, t, tg, dt))
+                        SweepOne(rig, t, dt);
                     continue;
                 }
 
@@ -1314,7 +1437,43 @@ namespace LogisticsHub
                     sc.energy = 0;
 
                 Fire(factory, tg.Id, tg.AstroId, dmg);
+                if (NoteShot(rig, t, tg, dt))
+                    SweepOne(rig, t, dt);
             }
+        }
+
+        /// <summary>
+        /// 【0.9.47】一发真正打出去之后才累计「连续开火」计时；超过
+        /// <see cref="C.TurretGiveUpSeconds"/> 判定为打不动的目标，拉黑
+        /// <see cref="C.TurretGiveUpHold"/> 秒换目标。返回 true 表示刚刚拉黑。
+        ///
+        /// 为什么必须挂在开火之后：0.9.24~0.9.46 是「连续锁定」计时，包含
+        /// 「炮塔转到位了但站内电量不足、一发都没打出去」的情况。那种目标
+        /// 8 s 后被拉黑，日志还写「仍未击毁」—— 实机上就是「有电的怪不掉血、
+        /// 没电的怪被当成打不动」。
+        /// </summary>
+        private bool NoteShot(Rig rig, int t, in Tgt tg, float dt)
+        {
+            if (rig.Lock == null || t >= rig.Lock.Length)
+                return false;
+            rig.Lock[t] += dt;
+            if (rig.Lock[t] <= C.TurretGiveUpSeconds)
+                return false;
+
+            rig.Lock[t] = 0f;
+            IgnoreAdd(rig, tg.Id, tg.AstroId);
+            LaserStop(rig, t);
+            rig.TargetEnemy[t] = -1;
+            rig.ScanTimer = 0f;
+            if (!_giveUpLogged)
+            {
+                _giveUpLogged = true;
+                Plugin.Log.LogInfo("炮塔目标放弃: enemyId=" + tg.Id + (tg.AstroId > 0 ? " astroId=" + tg.AstroId : "") +
+                                   " 连续开火 " + C.TurretGiveUpSeconds.ToString("0") +
+                                   "s 仍未击毁（判定为打不动的目标），拉黑 " +
+                                   C.TurretGiveUpHold.ToString("0") + "s 后重新选目标");
+            }
+            return true;
         }
 
         private void SweepAll(Rig rig, float dt)

@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.43";
+        public const string Version = "0.9.44";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -395,9 +395,38 @@ namespace LogisticsHub
         public const bool TurretCombat = true;
         // 【0.9.40】监控范围（玩家口中的「只有黑雾进圈才开打」就是这两条）：
         // 目标每 0.35 s 扫一次，超出对应圈的直接不进候选表 —— 基座激光塔不打圈外
-        // 的地面黑雾，塔顶电浆炮不打射程外的空中/太空目标（原版磁化电浆炮
-        // Search_Plasma 也是同款「先按 turretSpaceAttackRange 过滤」的口径）。
-        public const float TurretRange = 140f;          // 基座激光塔监控范围（m，只打地面目标）
+        // 的地面黑雾，塔顶电浆炮不打射程外的空中/太空目标。
+        //
+        // 【0.9.47】这三个数**都只是兜底**：运行时由 StationTurrets.EnsureRanges() 直接读
+        // 原版 prefab（基座 = 高频激光塔的 turretMaxAttackRange，塔顶对空 = 磁化电浆炮的
+        // turretMaxAttackRange，太空 = 同一 prefab 的 turretSpaceAttackRange），
+        // 再按 TurretRangeScale 放大站体口径。真值看启动日志「炮塔警戒范围: …」。
+        public const float TurretRange = 83f;           // 兜底：基座激光对地监控范围（= 外壳 43 + 原版 40，m）
+        /// <summary>
+        /// 【0.9.48】站体外壳半径（= 护盾罩半径，见 <see cref="ShieldRadius"/>）。
+        ///
+        /// 基座激光的警戒圈要从**外壳**往外量，不是从站体轴线（球心投影）量：
+        /// 原版高频激光塔的 40 m 是「炮塔 → 圈边」的距离，本站 4 座激光装在这个外壳上，
+        /// 所以地面圈 = 43 + 40 = **83 m**。
+        /// 0.9.40~0.9.47 写的是 40 × 3.5 = 140 m，那是从轴线量的，等于外墙再往外 97 m ——
+        /// 在半径 200 m 的行星上已经越过地平线（切平面下 47 m），所以看着「敌人还老远就开火」。
+        /// </summary>
+        public const float TurretHullRadius = 43f;
+        /// <summary>
+        /// 【0.9.47】警戒圈的「站体缩放系数」——**只用于塔顶对空**（太空射程不缩放）。
+        ///
+        /// 原版磁化电浆炮对空 140 m，×3.5 = 490 m。基座对地不走这个系数了（见
+        /// <see cref="TurretHullRadius"/>：从外壳量 40 m 才是原版手感）。
+        /// </summary>
+        public const float TurretRangeScale = 3.5f;
+        /// <summary>
+        /// 【0.9.47】兜底：塔顶电浆炮的**对空**（行星本地目标）监控范围 = 140 × 3.5。
+        ///
+        /// 之前这里没有独立常量 —— 对空直接借用了下面的太空射程 6500 m，结果在半径
+        /// 200 m 的行星上等于「整个空域无差别锁定」。原版对行星本地目标用的是
+        /// <c>turretMaxAttackRange</c>，太空目标才用 <c>turretSpaceAttackRange</c>。
+        /// </summary>
+        public const float TurretRangeAir = 490f;
         // 【0.9.45】玩家选定「方案 B」：两处基础伤害同时翻倍。
         //   基座激光 160 → 320，间隔 0.22 → 0.18（4 座合计 DPS 5818 → 14222）。
         //   基座**不吃站内电量**（原版高频激光塔就是纯电武器，靠建筑自身供电），
@@ -407,7 +436,7 @@ namespace LogisticsHub
         public const int TurretDamage = 320;            // 对地单发伤害（基础值，再 × energyDamageScale）
         public const float TurretFireInterval = 0.18f;  // 对地射击间隔（s）
         /// <summary>
-        /// 塔顶电浆炮的太空监控范围。**只作为读不到原版数据时的兜底**：
+        /// 塔顶电浆炮的太空监控范围，**只作为读不到原版数据时的兜底**：
         /// 运行时由 <c>StationTurrets.SpaceRange()</c> 直接读原版磁化电浆炮 prefab 的
         /// <c>turretSpaceAttackRange</c>（0.10.35 = 6500 m），与原版
         /// <c>TurretComponent.Search_Plasma / CheckTargetValidBeforeShoot</c> 同一口径。
