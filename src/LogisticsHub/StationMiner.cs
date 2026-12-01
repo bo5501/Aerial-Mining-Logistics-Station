@@ -37,6 +37,14 @@ namespace LogisticsHub
         /// 而 VeinData.amount 是整数，只能攒够 1 再扣 —— 这样长期平均正好等于倍率。
         /// </summary>
         private static readonly Dictionary<int, float> _costAcc = new Dictionary<int, float>();
+        /// <summary>【0.9.49】每帧的供电比例（0~1）。电量不够时按比例降速，不做「一刀切停机」。</summary>
+        private static readonly Dictionary<int, float> _supply = new Dictionary<int, float>();
+        /// <summary>采矿耗电的焦耳余数：一帧只有几十万 J 的小数部分，不累加会被截断。</summary>
+        private static readonly Dictionary<int, double> _powerAcc = new Dictionary<int, double>();
+        /// <summary>「供电不足」日志节流（每站 15 s 一条）。</summary>
+        private static readonly Dictionary<int, float> _limLog = new Dictionary<int, float>();
+        /// <summary>上一周期一个都没取到（仓储满 / 矿挖空）：按原版待机处理，不扣采矿电。</summary>
+        private static readonly Dictionary<int, bool> _idle = new Dictionary<int, bool>();
 
         /// <summary>每帧调用；内部按 C.MinePeriod 逐站节流。</summary>
         public static void Tick(PlanetFactory factory, StationComponent sc, Vector3 pos, float dt)
@@ -51,9 +59,27 @@ namespace LogisticsHub
                     _veins.Clear();
                     _acc.Clear();
                     _costAcc.Clear();
+                    _supply.Clear();
+                    _powerAcc.Clear();
+                    _limLog.Clear();
+                    _idle.Clear();
                 }
 
                 int key = sc.entityId;
+
+                // 没电就不钻孔。供电来自电网，或来自底座钻到的地热（StationDrill.Working）。
+                // 【0.9.49】这一条挪到周期节流**之前**：采矿耗电要每帧扣，不能只在结算那一帧扣
+                // （否则电池会像阶梯一样一秒掉一大格，货船起飞的扣电也挤在同一帧）。
+                if (!StationDrill.Working(factory, sc))
+                {
+                    _supply[key] = 0f;
+                    _acc[key] = 0f;
+                    return;
+                }
+
+                // 采矿耗电：台数 × 26.46 MW，从站点能量池扣；不够就按比例降速。
+                DrawPower(sc, key, dt);
+
                 float acc;
                 _acc.TryGetValue(key, out acc);
                 acc += dt;
@@ -64,24 +90,17 @@ namespace LogisticsHub
                 }
                 _acc[key] = 0f;                     // 无论是否采到都要清零，否则矿挖空后每帧都空转
 
-                // 没电就不钻孔。供电来自电网，或来自底座钻到的地热（StationDrill.Working）。
-                if (!StationDrill.Working(factory, sc))
-                    return;
-
                 List<int> list = GetVeins(factory, key, pos);
                 // 注意：list 可能是空的（纯海洋星球没有矿脉），但海洋资源照样要采，
                 // 所以这里不能提前 return，交给 MineMixed 自己判断。
 
-                // 地热越强，钻孔越快；再乘「矿物利用」的速度倍率
-                // （原版 miningSpeedScale = 1 + 0.10 × 等级）。
-                //
-                // 【0.9.27】基准从写死的 C.MinePerCycle 换成原版大型采矿机：
-                //   每矿脉每秒 = 600000 / prefabDesc.minerPeriod（见 VanillaVeinPerSecond）
-                //   本站 12 个吸气钟 = 12 条矿脉 → base = 12 × 该值 × 周期(1 s)
-                // 面板「每 1 s 取 N 个」显示的仍是最终 cap，所以改基准后数字会跟着变。
+                // 【0.9.49】产出 = 台数 × 一台机的速率 × 地热场地系数 × 供电比例。
+                // 台数 = C.MineMachineBase + 矿物利用等级 × C.MineMachinePerTechLevel
+                // （每级 +1 台，1 台 = 原版 300% 大矿机覆盖 12 条矿脉 = 36 个/s）。
+                // 面板「每 1 s 取 N 个」显示的仍是最终 cap，所以改台数后数字会跟着变。
                 MiningTech.Refresh(Time.unscaledTime);
                 float perVein = VanillaVeinPerSecond();
-                float basePerCycle = perVein * C.MineBaseVeins * C.MinePeriod;
+                int machines = MachineCount();
                 int cap = CycleCap(key);
 
                 if (!_baseLogged && VanillaMinerPeriod() > 0)
@@ -92,12 +111,21 @@ namespace LogisticsHub
                     Plugin.Log.LogInfo("采矿基准: 原版" + (mp != null ? mp.name : "采矿机") +
                                        "（itemId " + (mp != null ? mp.ID : 0) +
                                        "，minerPeriod=" + period + "）每矿脉 " +
-                                       perVein.ToString("0.###") + " 个/s × " +
-                                       C.MineBaseVeins + " 条 = " + basePerCycle.ToString("0.#") +
-                                       " 个/周期（再乘地热与矿物利用）");
+                                       perVein.ToString("0.###") + " 个/s；1 台 = " +
+                                       C.MineBaseVeins + " 条 × " +
+                                       C.MineMachineSpeed.ToString("0") + "（原版滑条上限）= " +
+                                       (perVein * C.MineBaseVeins * C.MineMachineSpeed).ToString("0.#") +
+                                       " 个/s；本站 " + machines + " 台（基准 " + C.MineMachineBase +
+                                       " + 矿物利用每级 " + C.MineMachinePerTechLevel + "）");
+                    Plugin.Log.LogInfo("采矿耗电: " + machines + " 台 × " +
+                                       Plugin.MinePowerMw.ToString("0.##") + " MW × 地热场地 " +
+                                       MineGeoFactor(key).ToString("0.00") + " = " +
+                                       MiningPowerMw(key).ToString("0.#") +
+                                       " MW（从站内电池扣，电网/地热/核电往同一个池子灌）");
                 }
 
-                MineMixed(factory, sc, list, cap);
+                int got = MineMixed(factory, sc, list, cap);
+                _idle[key] = got == 0;
             }
             catch (System.Exception e)
             {
@@ -172,13 +200,154 @@ namespace LogisticsHub
         /// <summary>
         /// 当前周期实际取矿上限。**面板与产出共用这一个函数**，免得两处各算一遍
         /// （0.9.26 之前面板自己拿 C.MinePerCycle 算，基准一换就会显示与实际不符）。
+        ///
+        /// 【0.9.49】口径 = 台数 × 一台机（12 条矿脉 × 原版 300%）× 地热场地系数 × 供电比例。
         /// </summary>
         internal static int CycleCap(int entityId)
         {
-            float basePerCycle = VanillaVeinPerSecond() * C.MineBaseVeins * C.MinePeriod;
-            return Mathf.Clamp(
-                Mathf.RoundToInt(basePerCycle * StationDrill.MineBoost(entityId) * MiningTech.SpeedMul),
-                1, C.MinePerCycle * 32);
+            float perMachine = VanillaVeinPerSecond() * C.MineBaseVeins * C.MineMachineSpeed;
+            float cap = MachineCount() * perMachine * MineGeoFactor(entityId) * C.MinePeriod *
+                        SupplyRatio(entityId);
+            return Mathf.Clamp(Mathf.RoundToInt(cap), 0, C.MineCapMax);
+        }
+
+        /// <summary>
+        /// 【0.9.49】当前台数 = <see cref="C.MineMachineBase"/> + 矿物利用等级 ×
+        /// <see cref="C.MineMachinePerTechLevel"/>。
+        ///
+        /// 1 台的定义跟着原版走：大型采矿机滑条上限 300% × 覆盖 12 条矿脉 = 36 个/s。
+        /// 升一级科技就多一台（玩家要的「升一级 = 多一台拉满的矿机」），
+        /// 不再用原版 miningSpeedScale 那种 +10% 的线性倍率 —— 因为本站的基数
+        /// 已经是 3 台，+10% 一级只等于 0.3 台，玩家看不出变化。
+        /// </summary>
+        internal static int MachineCount()
+        {
+            long n = (long)C.MineMachineBase + (long)C.MineMachinePerTechLevel * MiningTech.Level;
+            if (n < 1) n = 1;
+            if (n > 100000) n = 100000;             // 防溢出（真有这种等级时 cap 也早被 MineCapMax 截住）
+            return (int)n;
+        }
+
+        /// <summary>相对 Lv0 基准的速度倍率（面板「速度×N」用）。</summary>
+        internal static float MachineSpeedFactor()
+        {
+            return C.MineMachineBase > 0 ? (float)MachineCount() / C.MineMachineBase : 1f;
+        }
+
+        /// <summary>
+        /// 地热场地系数（0.33~1.0）：满强度 3.0 = 1.0（就是「3 台拉满机」的基准），
+        /// 强度 1.0 及以下 = 1/3 → 只剩 1 台机的速度。
+        ///
+        /// 为什么除一下：<see cref="C.MineMachineBase"/> 那 3 台的定义本来就按「满强度地热」
+        /// 定（玩家在满强度热点的实测值），再乘一次 3 会变成 9 台。
+        /// </summary>
+        internal static float MineGeoFactor(int entityId)
+        {
+            float f = StationDrill.MineBoost(entityId) / C.GeoMineBoostMax;
+            if (f < 0.01f) return 0.01f;
+            return f > 1f ? 1f : f;
+        }
+
+        /// <summary>满强度地热下的采矿功率（MW）—— 文档、日志、面板基准用。</summary>
+        internal static float MachinePowerMwMax()
+        {
+            return MachineCount() * Plugin.MinePowerMw;
+        }
+
+        /// <summary>当前台数下的采矿功率（MW），从站内电池扣。</summary>
+        internal static float MiningPowerMw(int entityId)
+        {
+            return MachinePowerMwMax() * MineGeoFactor(entityId);
+        }
+
+        /// <summary>上一帧的供电比例（0~1，1 = 电量充足按满速产出）。面板用来标「限流」。</summary>
+        internal static float SupplyRatio(int entityId)
+        {
+            float v;
+            return _supply.TryGetValue(entityId, out v) ? v : 1f;
+        }
+
+        /// <summary>上一周期是否待机（仓储满 / 矿挖空）：此时不扣采矿电，面板标「待机」。</summary>
+        internal static bool IsIdle(int entityId)
+        {
+            bool v;
+            return _idle.TryGetValue(entityId, out v) && v;
+        }
+
+        /// <summary>
+        /// 【0.9.49】每帧扣采矿电费：<c>台数 × 26.46 MW × dt</c>，写 <c>StationComponent.energy</c>
+        /// —— 和货船起飞、电网充电、地热/核电补电是同一个池子，所以「补电」与「耗电」
+        /// 在同一本账上，面板的电池读数就是真实余额。
+        ///
+        /// 不够电时**不硬停**，而是按 <c>可用电量 / 本帧需要</c> 的比例降速：
+        /// 电网供 120 MW、采矿要 200 MW 时，仍然按 60% 出矿，而不是 0 或满速跳变。
+        /// 比例写进 <c>_supply</c>，<see cref="CycleCap"/> 与面板共用。
+        /// </summary>
+        private static void DrawPower(StationComponent sc, int key, float dt)
+        {
+            // 上一周期一个都没取到（仓储满 / 矿脉挖空）：原版此时也退回待机功率，
+            // 这里干脆不扣 —— 否则站里塞满了还一直吃 79 MW，玩家只会觉得「漏电」。
+            // 但「没电导致限流」不能算待机，否则会来回抖：供电比例接近 0 时照常扣。
+            bool idle;
+            if (_idle.TryGetValue(key, out idle) && idle && SupplyRatio(key) > 0.01f)
+            {
+                _supply[key] = 1f;
+                return;
+            }
+
+            double need = (double)MiningPowerMw(sc.entityId) * 1e6 * dt;
+            if (need <= 0.0)
+            {
+                _supply[key] = 1f;
+                return;
+            }
+
+            double acc;
+            _powerAcc.TryGetValue(key, out acc);
+            acc += need;
+            if (acc < 1.0)
+            {
+                _powerAcc[key] = acc;               // 不足 1 J 先攒着，别被 long 截断
+                _supply[key] = 1f;
+                return;
+            }
+
+            long take = (long)acc;
+            acc -= take;
+            _powerAcc[key] = acc;
+
+            long have = sc.energy;
+            float ratio;
+            if (have >= take)
+            {
+                sc.energy = have - take;
+                ratio = 1f;
+            }
+            else
+            {
+                sc.energy = 0;
+                ratio = take > 0 ? (float)((double)have / take) : 0f;
+            }
+            _supply[key] = ratio;
+
+            if (ratio < 0.98f)
+                LogLimited(sc, key, ratio);
+        }
+
+        private static void LogLimited(StationComponent sc, int key, float ratio)
+        {
+            float now = Time.unscaledTime;
+            float last;
+            if (_limLog.TryGetValue(key, out last) && now - last < 15f)
+                return;
+            _limLog[key] = now;
+
+            Plugin.Log.LogWarning("采矿供电不足: 站 id=" + sc.id +
+                                  " 需要 " + MiningPowerMw(key).ToString("0.#") + " MW（" +
+                                  MachineCount() + " 台），电池只剩 " +
+                                  (sc.energy / 1e6).ToString("0.#") + " MJ → 按 " +
+                                  (ratio * 100f).ToString("0") + "% 限速出矿；" +
+                                  "接通电网（上限 120 MW）、补氘棒或给地热热点才能跑满");
         }
 
         /// <summary>原版采矿机的 prefabDesc.minerPeriod；读不到返回 0。</summary>
@@ -204,8 +373,9 @@ namespace LogisticsHub
         /// 产物取 planet.waterItemId），所以单独走一条不扣储量的分支。
         /// 只有站里真的有一个海洋卡槽时才产水，免得凭空生成玩家没配的物资。
         /// </summary>
-        private static void MineMixed(PlanetFactory factory, StationComponent sc,
-                                      List<int> list, int cap)
+        /// <summary>返回本周期实际入库的个数（0 = 满仓/无矿 → 下一帧按待机处理，不扣采矿电）。</summary>
+        private static int MineMixed(PlanetFactory factory, StationComponent sc,
+                                     List<int> list, int cap)
         {
             VeinData[] pool = factory.veinPool;
             var seen = new HashSet<int>();
@@ -232,7 +402,7 @@ namespace LogisticsHub
             bool hasOcean = ocean > 0 && HasSlot(sc, ocean);
             int totalKinds = kinds + (hasOcean ? 1 : 0);
             if (totalKinds == 0)
-                return;
+                return 0;
 
             int perKind = Mathf.Max(1, Mathf.CeilToInt((float)cap / totalKinds));
             int taken = 0;
@@ -256,7 +426,7 @@ namespace LogisticsHub
                     for (int q = 0; q < n; q++)
                     {
                         if (!Store(sc, v.productId, 1))
-                            return;                                // 仓储满了就停，别把矿挖掉却存不下
+                            return taken;                          // 仓储满了就停，别把矿挖掉却存不下
                         Deplete(factory, vi);
                         taken++;
                     }
@@ -271,8 +441,10 @@ namespace LogisticsHub
                 int n = Mathf.Min(perKind, cap - taken);
                 for (int q = 0; q < n; q++)
                     if (!StoreExisting(sc, ocean, 1))
-                        return;
+                        return taken;
             }
+
+            return taken;
         }
 
         /// <summary>只往「已经有这个物品的卡槽」里塞；没有/满了就返回 false（不会新建卡槽）。</summary>
@@ -311,6 +483,10 @@ namespace LogisticsHub
         {
             _veins.Remove(entityId);
             _acc.Remove(entityId);
+            _supply.Remove(entityId);
+            _powerAcc.Remove(entityId);
+            _limLog.Remove(entityId);
+            _idle.Remove(entityId);
         }
 
         /// <summary>无限资源模式（该模式下矿脉储量不扣，只出货）。</summary>

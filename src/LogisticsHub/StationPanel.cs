@@ -160,7 +160,7 @@ namespace LogisticsHub
         /// <summary>科技表第 2 行右格：激光 / 电浆伤害与每发能耗（0.9.31 拆成独立 Text，
         /// 之前挤在同一行 340 px 里必然顶边，只能压到 13 px）。</summary>
         private Text _weaponR;
-        /// <summary>0.9.30：标题行右侧的核电读数（第 10 格燃料棒 → FusionPowerMw）。</summary>
+        /// <summary>0.9.30：标题行右侧的核电读数（第 10 格燃料棒 → StationNuclear.PowerMw）。</summary>
         private Text _nuke;
         /// <summary>资源表上方的一行概况：种类 / 总储量。</summary>
         private Text _sumL;
@@ -582,7 +582,7 @@ namespace LogisticsHub
             hli.color = Accent;
             hli.raycastTarget = false;
 
-            // 【0.9.30】标题行右侧：核电读数（第 10 格燃料棒 → FusionPowerMw MW）。
+            // 【0.9.30】标题行右侧：核电读数（第 10 格燃料棒 → StationNuclear.PowerMw MW）。
             // 【0.9.31】字号 13 → 14，右边缘和下面所有读数对齐（都是 iw 右边）。
             _nuke = Label(_root, "nuke", Pad + 112f, 2f, iw - 112f, 32f, 14, TextFaint,
                           TextAnchor.MiddleRight);
@@ -951,7 +951,7 @@ namespace LogisticsHub
             else if (on)
             {
                 // 【0.9.30】没电网、地热也不够，但第 10 格有氘棒 → 核电在顶。
-                sMw = "核电 " + C.FusionPowerMw.ToString("0.#") + "MW";
+                sMw = "核电 " + StationNuclear.PowerMw.ToString("0.#") + "MW";
                 sMul = StationNuclear.FuelName(sc) + " " + StationNuclear.FuelCount(sc);
                 cMw = StNuke;
                 cMul = TextDim;
@@ -1002,12 +1002,11 @@ namespace LogisticsHub
                 bool on = StationDrill.Powered(key);
                 bool grid = StationDrill.GridOn(key);
                 float geo = StationDrill.StrengthOf(key);
-                float boost = StationDrill.MineBoost(key);
                 float mw = StationDrill.GeoPowerMw(key);
                 // 【0.9.25】实际从电网取用的功率。玩家反馈的「接上电网却看不到当前用多少电」
                 // 就是这一条 —— 状态行直接把它写进去，电力行也同步显示（见 PowerRow）。
                 float drawMw = StationDrill.GridDrawMw(_sw.factory, sc);
-                // 【0.9.30】第 10 格核电：有燃料棒就能顶起整座站（FusionPowerMw 直充站内电池）。
+                // 【0.9.30】第 10 格核电：有燃料棒就能顶起整座站（PowerMw 直充站内电池，随矿物利用提档）。
                 int fuel = StationNuclear.FuelCount(sc);
                 bool nukeFuel = StationNuclear.HasFuel(sc);
                 float nukeMw = StationNuclear.OutputMw(sc);
@@ -1083,21 +1082,27 @@ namespace LogisticsHub
                     }
                 }
 
-                // 「矿物利用」每级 +10% 采矿速度 / -6% 消耗，见 MiningTech。
+                // 「矿物利用」每级 +1 台矿机（0.9.49 起不再是原版 +10% 的速度倍率），
+                // 消耗仍是原版的 0.94^Lv，见 MiningTech。
                 // 0.9.14：这组数字从「钻孔」行的尾巴上挪下来单独成行（那行拼太长会顶出列宽）。
-                float techSpd = MiningTech.SpeedMul;
+                float techSpd = StationMiner.MachineSpeedFactor();
                 float techCost = MiningTech.CostMul;
                 int techLv = MiningTech.Level;
 
-                // ---- 3. 钻孔：节拍 + 地热（×）加成 ----
-                // 【0.9.27】钻孔产出直接问 StationMiner.CycleCap —— 它内部按原版大型采矿机
-                // （每矿脉 600000/minerPeriod 个/s × 12 条）算 base，再乘地热与矿物利用。
-                // 面板不再自己乘 C.MinePerCycle，否则基准一改就显示与实际产出不一致。
+                // ---- 3. 钻孔：台数 + 产出 + 耗电 ----
+                // 【0.9.49】采矿改成按「台数」计：1 台 = 原版大型采矿机 300% × 12 条矿脉，
+                // 每级矿物利用 +1 台，耗电 26.46 MW/台（从站内电池扣）。
+                // 面板直接问 StationMiner，避免自己算一套跟实际产出不一致。
+                // 供电不足时原版会把产出按比例压下去，这里用暖色标出来，玩家一眼知道该补电。
+                bool idle = on && StationMiner.IsIdle(sc.entityId);
+                bool limited = on && !idle && StationMiner.SupplyRatio(sc.entityId) < 0.98f;
                 _drill.text = on
                     ? StationMiner.CycleCap(sc.entityId) + " 个 / " + C.MinePeriod.ToString("0.#") +
-                      "s · ×" + boost.ToString("0.00")
+                      "s · " + StationMiner.MachineCount() + "台 · " +
+                      StationMiner.MiningPowerMw(sc.entityId).ToString("0") + "MW" +
+                      (idle ? " · 待机" : limited ? " · 限流" : "")
                     : "暂停 · 需供电";
-                _drill.color = on ? TextDim : TextFaint;
+                _drill.color = !on ? TextFaint : (limited ? StOff : TextDim);
 
                 // 【0.9.28】区分「没解锁」和「已解锁但还没升级」：
                 // 0.9.27 只要算出来 Lv0 就写「未研究」，于是科技页明明已经解锁的玩家

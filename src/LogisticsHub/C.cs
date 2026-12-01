@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.44";
+        public const string Version = "0.9.45";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -131,7 +131,9 @@ namespace LogisticsHub
         // 也就是每矿脉每秒 = 600000 / minerPeriod（高级矿机的 periodf 由 prefab 决定）。
         // 本站底盘有 12 个吸气钟，等价于 12 条矿脉同时开采，所以
         //     base = 12 × 600000 / minerPeriod 个/周期（周期 1 s）
-        // 之后再乘地热倍率与「矿物利用」的 miningSpeedScale，与原来一致。
+        // 【0.9.49】再按「台数」放大：1 台 = 上面这条 × 原版滑条上限 300%，
+        // 台数 = C.MineMachineBase + 矿物利用等级 × C.MineMachinePerTechLevel，
+        // 并同步扣 26.46 MW/台的站内电量（见 StationMiner.DrawPower）。
         /// <summary>
         /// 原版采矿机的**回退**物品 id（基础「采矿机」）。
         ///
@@ -143,11 +145,27 @@ namespace LogisticsHub
         public const int AdvMinerItemId = 2301;
         /// <summary>本站钻孔等价覆盖的矿脉条数：12 个吸气钟，一个钟对一条矿脉。</summary>
         public const int MineBaseVeins = 12;
+        // 【0.9.49】采矿从「倍率」改成「台数」，口径跟玩家对齐：
+        //   1 台 = 原版大型采矿机拉到滑条上限 300%、覆盖 12 条矿脉
+        //        = 12 × 60 × 3 = 2160 个/min = 36 个/s（满强度地热、矿物利用 Lv0）
+        //   本站 Lv0 基准 = 3 台（= 900% 原版 100%，6480 个/min）
+        //   矿物利用每升一级 +1 台（不做 +10% 的线性倍率了 —— 玩家要的是
+        //   「升一级就多一台拉满的矿机」这个直觉），并且同步加电力消耗。
+        /// <summary>原版大型采矿机滑条上限（300%）。1 台机的产出 = 12 条矿脉 × 这个倍率。</summary>
+        public const float MineMachineSpeed = 3.00f;
+        /// <summary>Lv0、满强度地热的基准台数（3 台 = 900% 原版 100%）。</summary>
+        public const int MineMachineBase = 3;
+        /// <summary>「矿物利用」每升一级增加的台数。</summary>
+        public const int MineMachinePerTechLevel = 1;
         /// <summary>
-        /// cap 的硬上限（个/周期）= <c>MinePerCycle × 32</c>。0.9.27 起 MinePerCycle 不再是
-        /// 基准产量，只作为「上限的单位」保留，避免地热 + 满级科技的极端组合把单周期撑爆。
+        /// 每台机的耗电（MW）= 原版大型采矿机 300% 的标称功率 2.94 × 3² = 26.46 MW。
+        /// 只有三分之一功率会从「待机功率」里扣回来，这里直接取标称值当口径。
+        /// 本站 30 GJ 电池在 79 MW 下能顶约 380 s，电网 120 MW 可以覆盖到 Lv1，
+        /// 再往上就得靠第 10 格核电（100 MW）或多建几座塔分摊。
         /// </summary>
-        public const int MinePerCycle = 16;
+        public const float MineMachinePowerMw = 26.46f;
+        /// <summary>单周期硬上限（个）。20 台机 = 720 个/s，给到 8192 足够且不会撑爆仓储。</summary>
+        public const int MineCapMax = 8192;
 
         // ---- 泊位环：上下两层，各 25 个（合计必须 = MaxShips = 50）----
         // 单圈 50 个时相邻只隔 2π·25/50 = 3.14 m，货船长约 6 m 必然首尾重叠；
@@ -209,13 +227,21 @@ namespace LogisticsHub
         //   功率(W) = GeoPowerPerSec × 强度
         // 强度由 PowerSystem.CalculateGeothermalStrength 给出（基座周围 5 点地形采样，
         // 实测原版取值区间约 0.55 ~ 1.36，熔岩/低洼处更高），所以「选址」这件事终于有意义。
-        /// <summary>强度 ×1.0 时的地热发电功率（W），约等于原版地热发电机的一半。</summary>
-        public const float GeoPowerPerSec = 2_000_000f;
-        // 【0.9.37】地热转换功率也跟「矿物利用」等级走（玩家要求「6 MW 也要同步绑定等级」）。
-        // 口径与采矿速度同一套线性累加：功率 ×(1 + 0.15 × Lv)，Lv0 满强度 = 6 MW，
-        // Lv6 = ×1.90 → 11.4 MW，Lv20 到顶 ×4 → 24 MW。
-        // 为什么比采矿的 +10%/级 高 5 个点：地热在 100 MW 核电面前量级太小，
-        // 若也按 10% 累加，玩家升到 Lv6 只多 3.6 MW，等于没感觉。
+        //
+        // 【0.9.51】系数从 2 MW 提到 **10 MW**（玩家指定）。之前对外文案写的是 6 MW，
+        //   是 0.9.5「并网发电机组」时代的额定值（GeoGenPower），那条路径 0.9.9 就被
+        //   回收掉了、实际生效的一直是 2 MW —— 文案与代码差了 3 倍。
+        //   现在统一成 10 MW：满强度 3.0 在 Lv0 = **30 MW**、Lv20（×4）= **120 MW**。
+        //   量级参照：塔顶 18 座电浆炮满速需 327 MW、采矿 Lv0 需 79 MW，
+        //   满强度热点上的地热刚好能顶掉采矿那一份，不再只是个零头。
+        /// <summary>地热强度 ×1.0 时的发电功率（W）。满强度 3.0 → 30 MW。</summary>
+        public const float GeoPowerPerSec = 10_000_000f;
+        // 【0.9.37】地热转换功率也跟「矿物利用」等级走（玩家要求「地热也要同步绑定等级」）。
+        // 口径与采矿速度同一套线性累加：功率 ×(1 + 0.15 × Lv)。
+        // 0.9.51 系数提到 10 MW 后：Lv0 满强度 = 30 MW，Lv6（×1.90）= 57 MW，
+        // Lv20 到顶（×4）= 120 MW。
+        // 为什么比采矿的 +10%/级 高 5 个点：地热量级本来就小，若也按 10% 累加，
+        // 玩家升到 Lv6 只多几 MW，等于没感觉。
         /// <summary>「矿物利用」每级给地热转换功率的加成（0.15 = +15%/级）。</summary>
         public const float GeoTechPerLevel = 0.15f;
         /// <summary>地热倍率上限（×4，即 Lv20 到顶）。</summary>
@@ -227,20 +253,18 @@ namespace LogisticsHub
         /// </summary>
         public const float GeoSelfPowerMin = 1.05f;
 
-        // ---- 底座 = 一台「地热发电机组」（0.9.5 新加，照原版地热发电机接进电网）----
-        // 用户要的是「像黑雾中继站那样打洞取星球地热」，所以光把能量灌进站内电池不够，
-        // 得让它在电网里真的算一台发电机（电网统计面板上看得见「+X MW」）。
-        // 做法：给站点实体挂一个 PowerGeneratorComponent（geothermal 标记），
-        // 强度由 PowerSystem.CalculateGeothermalStrength 现算 —— 和原版地热发电机同口径。
-        public const bool EnableGeoGenerator = true;
-        /// <summary>额定功率（W，强度 ×1.0 时）。原版地热发电机 3 MW，这里翻倍。</summary>
-        public const float GeoGenPower = 6_000_000f;
-        /// <summary>每 tick 的能量（游戏 60 tick/s）。真正写进 genPool.genEnergyPerTick 的值。</summary>
-        public const long GeoGenPerTick = 100_000L;      // 6 MW / 60
-        /// <summary>拉电缆的连线距离（m）。够到旁边一座输电塔就能并进同一张电网。</summary>
+        // ---- 0.9.5 的「并网发电机组」常量已删除（0.9.51 清理）----
+        // 当年想让底座在电网里算一台发电机（EnableGeoGenerator / GeoGenPower = 6 MW /
+        // GeoGenPerTick），靠给站点实体挂 PowerGeneratorComponent 实现。
+        // 0.9.9 起这条路被**永久放弃**并主动回收（见 StationGeo：会让原版每帧开关
+        // 「地热发电站」窗口，站体面板根本弹不出来），发电改由
+        // StationDrill.ChargeGeo 直接充站内电池，功率取 GeoPowerPerSec × 强度。
+        // 那三个常量留着只会误导（对外文案的 6 MW 就是从这儿漏出去的），故删除。
+        // 下面两个也只是历史记录，当前无代码引用（并网路径已废弃）：
+        /// <summary>（未使用）当年拉电缆的连线距离（m）。</summary>
         public const float GeoGridConnect = 30f;
         /// <summary>
-        /// 无线覆盖半径（m）。刻意给 0：本站不是输电塔，不该白送周围建筑无线供电。
+        /// （未使用）无线覆盖半径（m）。刻意给 0：本站不是输电塔，不该白送周围建筑无线供电。
         /// 「脱网自持」走的是另一条路 —— 地热强度 ≥ <see cref="GeoSelfPowerMin"/> 时
         /// 直接把地热充进站内能量池（StationDrill.ChargeGeo），不需要电网覆盖。
         /// </summary>
@@ -515,7 +539,20 @@ namespace LogisticsHub
         // 电网 120 MW 上限叠满 + 地热 + 核电三路一起上，或者多建几座塔分散。
         public const int FuelSlot = ManualSlots - 1;     // 9 = 面板左列第 10 格
         public const int FuelSlotMax = 100;              // 一格存 100 根（氘棒约 10 分钟满功率）
-        public const float FusionPowerMw = 100f;         // 单塔核电输出（玩家指定 100 MW）
+
+        // 【0.9.50】核电输出改成「跟矿物利用等级走」：
+        //   基础 100 MW；矿物利用每满 3 级 +200 MW（Lv3 = 300、Lv6 = 500、Lv9 = 700 …）。
+        //   公式：PowerMw = 基础 + 200 × ⌊等级 / 3⌋
+        // 仍然遵守能量守恒：功率越高、同一根棒烧得越快（时长 = 热值 ÷ 功率），
+        // 所以这不是「白拿电」，只是把一格燃料的放电速度提上去 ——
+        // 后期塔顶 18 座电浆炮满速要 327 MW，光靠电网 120 MW 早就顶不住，
+        // 必须让核电跟着科技一起长大。
+        /// <summary>核电基础输出（MW）= 矿物利用 Lv0~2 时的功率。</summary>
+        public const float FusionPowerBaseMw = 100f;
+        /// <summary>每满 <see cref="FusionPowerStepLevels"/> 级矿物利用，核电 +这么多 MW。</summary>
+        public const float FusionPowerStepMw = 200f;
+        /// <summary>核电提档所需的矿物利用级数（3 级一档）。</summary>
+        public const int FusionPowerStepLevels = 3;
         /// <summary>读不到 ItemProto.HeatValue 时的兜底热值（氘核燃料棒 600 MJ）。</summary>
         public const long FallbackRodHeat = 600_000_000L;
 

@@ -45,6 +45,14 @@ namespace LogisticsHub
         /// </summary>
         public static float DamageMul = 1f;
 
+        /// <summary>
+        /// 【0.9.49】每台矿机的采矿耗电（MW），配置 <c>Mining/PowerPerMachineMw</c>，默认
+        /// <see cref="C.MineMachinePowerMw"/> = 26.46（原版大型采矿机 300% 的标称功率）。
+        /// 台数 = 3 + 矿物利用等级，所以 Lv0 = 79.4 MW、每升一级 +26.46 MW。
+        /// 觉得后期太吃电就调小这一条，不用重编译。
+        /// </summary>
+        public static float MinePowerMw = C.MineMachinePowerMw;
+
         private static Harmony _harmony;
         private static bool _iconApplied;
 
@@ -94,6 +102,24 @@ namespace LogisticsHub
             {
                 DamageMul = 1f;
                 Log.LogWarning("读取炮塔伤害倍率失败（按 1.0 处理）: " + e.Message);
+            }
+
+            try
+            {
+                MinePowerMw = Config.Bind("Mining", "PowerPerMachineMw", C.MineMachinePowerMw,
+                    "每台矿机的采矿耗电（MW），默认 26.46 = 原版大型采矿机拉到 300% 的标称功率。\n" +
+                    "本站台数 = 3 + 矿物利用等级：Lv0 是 3 台 = 79.4 MW，每升一级 +26.46 MW。\n" +
+                    "耗电直接从站内电池扣（电网 / 地热 / 核电往同一个池子补），不够就按比例降速。\n" +
+                    "站体电网取电上限只有 120 MW，Lv2 往上通常要配第 10 格核电或多建几座塔分摊。\n" +
+                    "觉得太贵就调小（例如 8 = 每台 8 MW），填 0 = 采矿不耗电。取值夹在 0 ~ 1000。").Value;
+                if (MinePowerMw < 0f) MinePowerMw = 0f;
+                if (MinePowerMw > 1000f) MinePowerMw = 1000f;
+            }
+            catch (Exception e)
+            {
+                MinePowerMw = C.MineMachinePowerMw;
+                Log.LogWarning("读取采矿耗电配置失败（按 " + C.MineMachinePowerMw + " MW/台 处理）: " +
+                               e.Message);
             }
 
             try

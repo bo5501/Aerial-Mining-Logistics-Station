@@ -1425,7 +1425,7 @@ namespace LogisticsHub
                                                " J < 每发 " + C.LaserShotEnergy + " J）——" +
                                                "接电网 / 建在地热上 / 往左列第 " + (C.FuelSlot + 1) +
                                                " 格补氘核燃料棒（核电 " +
-                                               C.FusionPowerMw.ToString("0.#") + " MW）即可");
+                                               StationNuclear.PowerMw.ToString("0.#") + " MW）即可");
                         }
                     }
                     continue;
@@ -1695,7 +1695,7 @@ namespace LogisticsHub
                                            " J < 每发 " + C.PlasmaShotEnergy + " J）——" +
                                            "接电网 / 建在地热上 / 往左列第 " + (C.FuelSlot + 1) +
                                            " 格补氘核燃料棒（核电 " +
-                                           C.FusionPowerMw.ToString("0.#") + " MW）即可");
+                                           StationNuclear.PowerMw.ToString("0.#") + " MW）即可");
                     }
                 }
                 return ShotResult.NoAmmo;

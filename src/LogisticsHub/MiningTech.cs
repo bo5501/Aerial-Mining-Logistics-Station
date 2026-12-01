@@ -22,7 +22,14 @@ namespace LogisticsHub
         /// <summary>当前「矿物利用」等级。</summary>
         public static int Level { get; private set; }
 
-        /// <summary>采矿速度倍率 = <c>history.miningSpeedScale</c>（1 + 0.10 × 等级）。</summary>
+        /// <summary>
+        /// 原版采矿速度倍率 = <c>history.miningSpeedScale</c>（1 + 0.10 × 等级）。
+        ///
+        /// 【0.9.49】本站钻孔**不再**用它：采矿速度改成「台数」制
+        /// （<see cref="C.MineMachineBase"/> + 每级 <see cref="C.MineMachinePerTechLevel"/> 台，
+        /// 见 <c>StationMiner.MachineCount</c>），升一级就多一台拉满的原版大矿机，
+        /// 而不是 +10%。这里只保留原值，供日志诊断（确认存档里的科技状态没被别的 mod 改坏）。
+        /// </summary>
         public static float SpeedMul { get; private set; } = 1f;
 
         /// <summary>矿脉消耗倍率 = <c>history.miningCostRate</c>（0.94 ^ 等级）。</summary>
@@ -212,7 +219,10 @@ namespace LogisticsHub
             if (changed)
             {
                 Plugin.Log.LogInfo("采矿科技: 矿物利用 Lv" + lv +
-                                   " → 速度 ×" + spd.ToString("0.00") +
+                                   " → " + StationMiner.MachineCount() + " 台矿机（×" +
+                                   StationMiner.MachineSpeedFactor().ToString("0.00") + "）" +
+                                   " 耗电 " + StationMiner.MachinePowerMwMax().ToString("0") + " MW（满地热）" +
+                                   " 核电 " + StationNuclear.PowerMw.ToString("0") + " MW" +
                                    " 耗矿 ×" + cost.ToString("0.000") +
                                    "（" + (cost * 100f).ToString("0.#") + "%）" +
                                    " 地热 ×" + GeoMul.ToString("0.00") +

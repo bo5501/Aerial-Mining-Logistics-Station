@@ -141,7 +141,7 @@ namespace LogisticsHub
                                        " 地热强度=" + geo.ToString("0.00") +
                                        " 地热发电=" + GeoPowerMw(key).ToString("0.00") + "MW（直充站内电池，" +
                                        "矿物利用 ×" + MiningTech.GeoMul.ToString("0.00") + "）" +
-                                       (nuke ? " 核电=" + C.FusionPowerMw.ToString("0.#") + "MW" : ""));
+                                       (nuke ? " 核电=" + StationNuclear.PowerMw.ToString("0.#") + "MW" : ""));
                 }
 
                 // ---- 3) 地热直充：除了并网发电，还直接往站内能量池灌一份，
@@ -248,9 +248,9 @@ namespace LogisticsHub
         /// <summary>
         /// 地热发电功率（MW）：<c>GeoPowerPerSec × 强度 × 矿物利用倍率</c>。
         ///
-        /// 【0.9.37】第三项是玩家要求的「地热 6 MW 也要跟矿物利用等级同步」——
-        /// 满强度 3.0 在 Lv0 时正好 6 MW，Lv6 变 11.4 MW（×1.90），Lv20 到顶 24 MW（×4）。
-        /// 面板读数、功率算式、`物流站已启动` 日志都读这里，所以改倍率不会有两份口径。
+        /// 【0.9.51】系数 = 10 MW：满强度 3.0 在 Lv0 就是 **30 MW**，Lv6（×1.90）= 57 MW，
+        /// Lv20 到顶（×4）= 120 MW。面板读数、功率算式、`物流站已启动` 日志都读这里，
+        /// 所以改系数不会出现「显示一个数、实际发另一个数」的两份口径。
         /// </summary>
         public static float GeoPowerMw(int entityId)
         {

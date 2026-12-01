@@ -1332,13 +1332,21 @@ namespace LogisticsHub
                 "matching the Dark Fog relay station's hovering height; four thinner bands circle " +
                 "it and carry cargo and command pulses between base and hub.\n" +
                 "The base bores six geothermal wells into the crust and feeds them into the power " +
-                "grid as a geothermal generator (6 MW x ground heat, same sampling as the vanilla " +
+                "grid as a geothermal generator (10 MW x ground heat, same sampling as the vanilla " +
                 "geothermal power plant), so a station parked on a hot spot can run off-grid. The " +
                 "drill also scans every resource on the planet - ore veins, crude oil seeps and the " +
                 "ocean (water / sulfuric acid) - auto-fills the mining slots and starts mining. " +
+                "Mining is measured in machines: 1 machine = a vanilla Advanced Mining Machine at " +
+                "300% speed covering 12 veins (2,160/min). The station starts at 3 machines " +
+                "(6,480/min on a full geothermal spot) and every Mineral Exploitation level adds " +
+                "1 more; each machine draws 26.46 MW straight from the station battery " +
+                "(grid, geothermal and fuel rods refill the same pool), and a power shortage " +
+                "throttles output instead of stopping it. " +
                 "The station window shows 10 cargo slots; its right column lists, per resource, how " +
                 "much is left in the ground and how much is already in the station. " +
-                "20 slots x 500,000 items.",
+                "20 slots x 500,000 items. Slot 10 takes fuel rods (deuteron / antimatter / strange " +
+                "annihilation) as a fusion reactor: 100 MW base, +200 MW for every 3 levels of " +
+                "Mineral Exploitation (300 MW at Lv3, 500 MW at Lv6, ...).",
                 "建在行星轨道层上的超大型物流枢纽，底部钻孔直接开采脚下星球的矿脉。\n" +
                 "基座 12 个传送带接口（每条边中心 1 个，径向朝外）；上下两层停靠环各 25 个泊位" +
                 "（间距 6.3 m）；低空 16 条运输机发射道；" +
@@ -1355,26 +1363,37 @@ namespace LogisticsHub
                 "中央一道细光柱把碟形站体托到 82 m 高（与黑雾中继站同高，中间没有实体塔身），" +
                 "光柱外围还有 4 条细能量带在底座与塔顶之间来回传送物资与指令。\n" +
                 "底座本身就是一台地热发电机组：取地热的方式与原版地热发电机完全一致" +
-                "（基座周围 5 点地形采样），功率 6 MW × 地热强度（再乘「矿物利用」倍率：" +
+                "（基座周围 5 点地形采样），功率 10 MW × 地热强度（再乘「矿物利用」倍率：" +
                 "每级 +15%，最高 ×4），直接充进站内电池；建在热的地方甚至不用接电缆也能自己转。\n" +
                 "钻孔会扫描本星球的全部资源 —— 矿脉、原油油渗、以及海洋（水 / 硫酸），" +
                 "自动占用 10 格采矿仓储并开始供应。\n" +
+                "采矿速度按「台数」算：1 台 = 原版大型采矿机拉到 300% 并覆盖 12 条矿脉" +
+                "（2160 个/min）；本站基准 3 台（6480 个/min，满强度地热），" +
+                "每台耗电 26.46 MW，直接从站内电池扣（电网 / 地热 / 核电往同一个池子补）。" +
+                "「矿物利用」每升一级加 1 台，耗电同步增加；电量不足时按比例降速而不是直接停。\n" +
                 "站体窗口里就是全部物资界面：左边 10 格卡槽留给你自己配货，右边一列是只读的" +
-                "采矿情况（每种资源还剩多少、站里已存多少）。每格 50 万。");
+                "采矿情况（每种资源还剩多少、站里已存多少）。每格 50 万。\n" +
+                "左列第 10 格是燃料格：放氘核 / 反物质 / 奇异湮灭燃料棒就是核电，" +
+                "输出 100 MW 起，矿物利用每满 3 级 +200 MW（Lv3 = 300、Lv6 = 500…）。");
             ProtoRegistry.RegisterString(C.LTechName,
                 "Aerial Mining Hub",
                 "空中采矿枢纽");
             ProtoRegistry.RegisterString(C.LTechDesc,
                 "Unlocks the Aerial Mining Logistics Station.\n" +
                 "The station's drill also inherits Mineral Exploitation: every level of that " +
-                "upgrade gives +10% mining speed and -6% ore consumed per mining cycle, " +
-                "plus +15% geothermal power conversion (capped at 4x).\n" +
+                "upgrade adds +1 mining machine (a vanilla Advanced Mining Machine at 300%), " +
+                "-6% ore consumed per mining cycle and +26.46 MW of mining load, " +
+                "plus +15% geothermal power conversion (capped at 4x). " +
+                "The fuel-rod reactor in slot 10 scales with it too: 100 MW base, " +
+                "+200 MW for every 3 levels. " +
                 "Turret damage follows the vanilla Energy Weapon Damage upgrade instead " +
                 "(+10% per level, laser turrets and plasma cannons alike).",
                 "解锁「空中采矿机物流运输站」。\n" +
                 "站体钻孔同时继承「矿物利用」升级：该升级每提升一级，" +
-                "采矿作业速度 +10%，每次采矿作业消耗的矿物 -6%，" +
+                "站体采矿 +1 台（1 台 = 原版大型采矿机拉到 300% 的产出），" +
+                "每次采矿作业消耗的矿物 -6%，耗电同步增加 26.46 MW；" +
                 "以及地热能量转换 +15%（底座打洞取到的地热发电量，最高 ×4）。\n" +
+                "左列第 10 格的燃料棒核电也跟着这条科技长：基础 100 MW，每满 3 级 +200 MW。\n" +
                 "炮塔伤害不跟这条科技走：基座激光塔与塔顶电浆炮都吃原版" +
                 "「升级 → 能量武器伤害」（每级 +10%，与原版炮塔同一口径）。");
             ProtoRegistry.RegisterString(C.LTechConclusion,

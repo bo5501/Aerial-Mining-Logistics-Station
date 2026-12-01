@@ -16,9 +16,11 @@ namespace LogisticsHub
     ///
     /// 数值全部对齐原版，不凭空发电：
     ///   · 燃料热值读 <c>ItemProto.HeatValue</c>（氘核燃料棒 600 MJ）；
-    ///   · 输出 <see cref="C.FusionPowerMw"/> = 100 MW（0.9.36 由 15 → 80 → 100，玩家指定）；
-    ///   · 一根棒能发的电是固定的，所以输出越高烧得越快：氘棒 6 s / 反物质棒 72 s /
-    ///     奇异湮灭棒 720 s（时长 = 热值 ÷ 100 MW），燃料消耗速度玩家可以自己算。
+    ///   · 输出见 <see cref="PowerMw"/>：基础 100 MW，**矿物利用每满 3 级 +200 MW**
+    ///     （Lv3 = 300、Lv6 = 500、Lv9 = 700…，0.9.50 玩家指定）；
+    ///   · 一根棒能发的电是固定的，所以输出越高烧得越快：Lv0 下氘棒 6 s / 反物质棒 72 s /
+    ///     奇异湮灭棒 720 s（时长 = 热值 ÷ 功率），燃料消耗速度玩家可以自己算。
+    ///     提档后同一根棒按比例烧得更快 —— 能量守恒，不是白拿电。
     ///
     /// 电池满了就**暂停烧燃料**（省棒），面板显示「待机·电池满」。
     ///
@@ -100,10 +102,34 @@ namespace LogisticsHub
             }
         }
 
+        /// <summary>
+        /// 【0.9.50】核电当前输出功率（MW），跟「矿物利用」等级走：
+        /// <code>
+        /// PowerMw = C.FusionPowerBaseMw(100) + C.FusionPowerStepMw(200) × ⌊等级 / 3⌋
+        /// </code>
+        /// Lv0~2 = 100、Lv3~5 = 300、Lv6~8 = 500、Lv9~11 = 700 …
+        ///
+        /// 等级只有一份真值（<see cref="MiningTech.Level"/>，读存档里的科技状态），
+        /// 所以换存档 / 别的 mod 改科技都会自动跟随，本站不另存副本。
+        /// 注意这里是**功率**不是产能：一根棒的总电量仍然是它的热值，
+        /// 提档只会让同一根棒烧得更快（<see cref="RodSeconds"/> 跟着变短）。
+        /// </summary>
+        internal static float PowerMw
+        {
+            get
+            {
+                int lv = MiningTech.Level;
+                if (lv < 0)
+                    lv = 0;
+                int steps = lv / C.FusionPowerStepLevels;
+                return C.FusionPowerBaseMw + steps * C.FusionPowerStepMw;
+            }
+        }
+
         /// <summary>默认燃料棒在当前输出功率下能烧多久（s）。</summary>
         internal static float RodSeconds
         {
-            get { return RodHeat / (C.FusionPowerMw * 1e6f); }
+            get { return RodHeat / (PowerMw * 1e6f); }
         }
 
         // ==================== 识别燃料 ====================
@@ -171,10 +197,14 @@ namespace LogisticsHub
                     if (i > 0)
                         list += "、";
                     list += NameOf(id) + " " + (HeatOf(id) / 1_000_000.0).ToString("0.#") + "MJ/" +
-                            (HeatOf(id) / (C.FusionPowerMw * 1e6)).ToString("0") + "s";
+                            (HeatOf(id) / (PowerMw * 1e6)).ToString("0") + "s";
                 }
                 Plugin.Log.LogInfo("核电燃料: 识别到 " + _rodIds.Count + " 种燃料棒（" + list +
-                                   "），基础输出 " + C.FusionPowerMw.ToString("0.#") + " MW；" +
+                                   "），当前输出 " + PowerMw.ToString("0.#") + " MW（基础 " +
+                                   C.FusionPowerBaseMw.ToString("0") + " + 每 " +
+                                   C.FusionPowerStepLevels + " 级矿物利用 +" +
+                                   C.FusionPowerStepMw.ToString("0") + " MW，当前 Lv" +
+                                   MiningTech.Level + "）；" +
                                    "第 " + (C.FuelSlot + 1) + " 格任意一种都认，默认请求 " +
                                    NameOf(_rodIds[0]) + "（" + C.FuelSlotMax + " 根上限）");
             }
@@ -344,8 +374,8 @@ namespace LogisticsHub
                 {
                     Plugin.Log.LogInfo("核电燃料格: 站 id=" + sc.id + " 第 " + (slot + 1) + " 格 = " +
                                        NameOf(s.itemId) + "（" + (HeatOf(s.itemId) / 1_000_000.0).ToString("0.#") +
-                                       " MJ/根，" + C.FusionPowerMw.ToString("0.#") + " MW 下每根烧 " +
-                                       (HeatOf(s.itemId) / (C.FusionPowerMw * 1e6)).ToString("0") + " s）");
+                                       " MJ/根，" + PowerMw.ToString("0.#") + " MW 下每根烧 " +
+                                       (HeatOf(s.itemId) / (PowerMw * 1e6)).ToString("0") + " s）");
                 }
                 return true;
             }
@@ -382,7 +412,7 @@ namespace LogisticsHub
             {
                 Plugin.Log.LogInfo("核电燃料格: 站 id=" + sc.id + " 第 " + (slot + 1) +
                                    " 格 → " + NameOf(item) + "（需求 " + C.FuelSlotMax + " 根，" +
-                                   C.FusionPowerMw.ToString("0.#") + " MW / 根 " +
+                                   PowerMw.ToString("0.#") + " MW / 根 " +
                                    RodSeconds.ToString("0") + " s）");
             }
             return true;
@@ -392,7 +422,7 @@ namespace LogisticsHub
 
         /// <summary>
         /// 每帧由 <see cref="StationDrill.Tick"/> 调用：先把第 10 格校正成燃料格，
-        /// 有棒就往站内电池灌 <see cref="C.FusionPowerMw"/> MW，并按热值扣棒。
+        /// 有棒就往站内电池灌 <see cref="PowerMw"/> MW，并按热值扣棒。
         ///
         /// 放在供电判定**之前**：核电本身就是一种供电来源，必须先算它，
         /// 否则「没电网、地热也不够、但有棒」的站会被判成断电而不启动。
@@ -403,6 +433,8 @@ namespace LogisticsHub
                 return;
 
             int key = sc.entityId;
+            // 输出功率跟「矿物利用」等级走，先把等级刷到最新（内部 2 s 节流，代价可忽略）。
+            MiningTech.Refresh(Time.unscaledTime);
             if (!EnsureSlot(sc))
             {
                 _out[key] = 0f;
@@ -428,9 +460,10 @@ namespace LogisticsHub
                 return;
             }
 
-            float mw = C.FusionPowerMw;
+            float mw = PowerMw;
             // 每根能烧多久由**这根棒自己的热值**决定，能量守恒：
-            // 100 MW 下 氘棒 600 MJ → 6 s、反物质棒 7.2 GJ → 72 s、奇异湮灭 72 GJ → 720 s。
+            // Lv0（100 MW）下氘棒 600 MJ → 6 s、反物质棒 7.2 GJ → 72 s、奇异湮灭 72 GJ → 720 s；
+            // 提档到 300/500 MW 后同一根棒按比例烧得更快（时长 = 热值 ÷ 功率）。
             double rodSec = HeatOf(slotItem) / (mw * 1e6);
             if (rodSec < 0.1)
                 rodSec = 0.1;
