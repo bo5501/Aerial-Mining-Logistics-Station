@@ -161,7 +161,16 @@ namespace LogisticsHub
                     Published = true,
                     IsHiddenTech = false,
                     IsObsolete = false,
-                    IsLabTech = false,
+                    // 【0.9.56 修正】必须是 true —— 这是「研究站（矩阵研究站）能研究这条科技」的开关。
+                    // 原版三处都按它过滤，写 false 的后果是「节点能点、队列能进、进度永远是 0」：
+                    //   · LabComponent.SetFunction：`if (techProto != null && techProto.IsLabTech) techId = _techId;`
+                    //     —— false 时 techId 恒为 0，研究站直接当「没有科技」，界面提示没有可研究项目；
+                    //   · FactorySystem.GameTick：`if (num > 0 && techProto != null && techProto.IsLabTech …)`
+                    //     —— false 时整段 hash 上传被跳过，techHashedThisFrame 一直是 0，
+                    //     科技节点上就显示「缺少研究材料」，玩家看到的就是「研究站不工作」；
+                    //   · UILabWindow：同样按它决定显示科技还是「没有科技」提示。
+                    // 对照：别的加科技 MOD（EnergyHub 1999）也是 IsLabTech = true。
+                    IsLabTech = true,
                     // 一次性科技：原版（以及 ProjectGenesis 导出的原版数据）里这类节点
                     // Level = MaxLevel = 0，研究完成时 GameHistoryData 会写
                     // curLevel = maxLevel = 0，界面不显示「Lv1」。
@@ -173,14 +182,16 @@ namespace LogisticsHub
                     PreTechs = pre > 0 ? new[] { pre } : new int[0],
                     PreTechsImplicit = new int[0],
                     PreTechsMax = false,
-                    // 研究材料（0.9.19）：电磁矩阵 / 能量矩阵 / 结构矩阵 各 2400 个。
+                    // 研究材料（0.9.58 重定）：电磁矩阵 200 / 能量矩阵 100 / 结构矩阵 100。
                     // 原版的材料数量公式是 count = HashNeeded × ItemPoints[i] / 3600
                     // （见 GameHistoryData.UploadTech / TechProto.Preload 里 itemArray 的算法），
-                    // 所以 HashNeeded=3600、ItemPoints=2400 恰好等于每种 2400 个；
-                    // 三个 ItemPoints 相同也意味着三种矩阵是「等权」的，少一种就研究不动。
+                    // 而研究站的上传速度固定 60 hash/s，所以 ItemPoints 是「矩阵值多少 hash」、
+                    // HashNeeded 才是「研究多久」，两者必须按原版比例一起定（详见 C.TechHashNeeded 注释）。
+                    // 0.9.19 只盯着「材料要 2400 个」把 ItemPoints 写成 2400，导致每个矩阵只值
+                    // 1.5 hash、研究站要每种先攒 2400 个才肯开工、满速要 40 个/s（超过 MK3 带 30/s）。
                     Items = new[] { 6001, 6002, 6003 },
-                    ItemPoints = new[] { 2400, 2400, 2400 },
-                    HashNeeded = 3600L,
+                    ItemPoints = (int[])C.TechItemPoints.Clone(),
+                    HashNeeded = C.TechHashNeeded,
                     UnlockRecipes = new[] { C.RecipeId },
                     UnlockFunctions = new int[0],
                     UnlockValues = new double[0],
@@ -409,35 +420,109 @@ namespace LogisticsHub
         }
 
         /// <summary>
-        /// 在 origin 同一行往两侧找一个空格。<b>格距必须是 4</b>：统计 ProjectGenesis 导出的
-        /// 原版 143 条科技坐标，相邻前置/后继的位移是 (4,0) 92 次、(4,±4) 44 次、(4,±8) 9 次，
-        /// 没有一个是 2。0.9.16 之前按 2 格摆放，节点会压在前置那张展开卡的右半边，
-        /// 而且原版连线的长度是
-        /// <c>节点2.x - (节点1右边 + 140)</c>，2 格（≈94 px）减 140 直接变负数 ——
-        /// 箭头 sizeDelta.x 为负，于是「缺流程线」。
+        /// 给本节点挑一个坐标。<b>按装了什么 MOD 分两种布局</b>：
+        ///
+        /// <list type="bullet">
+        /// <item><b>没装创世之书</b>（原版树 / 只装了小科技 MOD）：树是稀疏的，同行往两侧各扫 8 格
+        ///   一定能找到位，扫不到就按原版的斜向分支位（±4 的整数倍）往下挪 —— 见
+        ///   <see cref="FindVanillaTechSpot"/>。</item>
+        /// <item><b>装了创世之书</b>：它把整棵主树（含原版 143 条）**重排成一张密排网格**
+        ///   —— 行距/列距仍是 4，但每行从 x=5 一直连排到 x=57，一行十几个节点。
+        ///   这时「同行 ±8 格」几乎必然全被占满，退回斜向分支位就会**跨 4 行**，
+        ///   而原版只给同行节点画流程线 → 玩家看到的就是「节点孤零零飘在树上、没有线」。
+        ///   所以改走 <see cref="FindGenesisTechSpot"/>：接到前置所在行的**连续段端点**上。</item>
+        /// </list>
         /// </summary>
         private static Vector2 FindTechSpot(Vector2 origin)
+        {
+            return ModCompat.HasGenesis ? FindGenesisTechSpot(origin) : FindVanillaTechSpot(origin);
+        }
+
+        /// <summary>
+        /// 原版（无创世之书）布局：在 origin 同一行往两侧找一个空格。
+        /// </summary>
+        private static Vector2 FindVanillaTechSpot(Vector2 origin)
         {
             var set = LDB.techs;
             for (int step = 1; step <= 8; step++)
             {
-                Vector2 r = new Vector2(origin.x + 4f * step, origin.y);
+                Vector2 r = new Vector2(origin.x + C.TechGridStep * step, origin.y);
                 if (!TechOccupied(set, r, null))
                     return r;
-                Vector2 l = new Vector2(origin.x - 4f * step, origin.y);
+                Vector2 l = new Vector2(origin.x - C.TechGridStep * step, origin.y);
                 if (!TechOccupied(set, l, null))
                     return l;
             }
             // 整行都挤满了就按原版的斜向分支位（±4 的整数倍）往下挪
             for (int row = 1; row <= 4; row++)
             {
-                Vector2 p = new Vector2(origin.x + 4f, origin.y - 4f * row);
+                Vector2 p = new Vector2(origin.x + C.TechGridStep, origin.y - C.TechGridStep * row);
                 if (!TechOccupied(set, p, null))
                     return p;
-                Vector2 q = new Vector2(origin.x + 4f, origin.y + 4f * row);
+                Vector2 q = new Vector2(origin.x + C.TechGridStep, origin.y + C.TechGridStep * row);
                 if (!TechOccupied(set, q, null))
                     return q;
             }
+            return new Vector2(origin.x, origin.y);
+        }
+
+        /// <summary>
+        /// 创世之书布局：接到前置所在行的**连续段端点**上，保证「同行 + 格距 4」这两个
+        /// 原版画线的前提同时成立，同时不打断它那一行的阅读顺序。
+        ///
+        /// 为什么不是「同行第一个空格」而是「连续段端点」：创世之书的行是密排的，
+        /// 若前置在行中间，它左右紧邻的位置都是别人的节点，「第一个空格」会落在行尾之后
+        /// 很远的地方 —— 中间隔着十几个节点，线横穿整行。而接到端点（行尾/行首）上，
+        /// 节点顺序就是连续的，看起来是这行自然延长了一格。
+        ///
+        /// 顺序：先右端（原版树左→右读，往右追加最自然）→ 左端 → 相邻行。
+        /// </summary>
+        private static Vector2 FindGenesisTechSpot(Vector2 origin)
+        {
+            var set = LDB.techs;
+            if (set?.dataArray == null)
+                return origin;
+
+            float y = origin.y;
+
+            // ① 沿这一行往右/往左走，直到撞上空格（连续段的两个端点）
+            float right = origin.x;
+            for (int i = 0; i < C.TechRowScanMax; i++)
+            {
+                Vector2 p = new Vector2(right + C.TechGridStep, y);
+                if (!TechOccupied(set, p, null))
+                    break;
+                right = p.x;
+            }
+            float left = origin.x;
+            for (int i = 0; i < C.TechRowScanMax; i++)
+            {
+                Vector2 p = new Vector2(left - C.TechGridStep, y);
+                if (!TechOccupied(set, p, null))
+                    break;
+                left = p.x;
+            }
+
+            // ② 接在右端后面（就是循环里第一个空格的位置），再接左端
+            Vector2 cand = new Vector2(right + C.TechGridStep, y);
+            if (!TechOccupied(set, cand, null))
+                return cand;
+            cand = new Vector2(left - C.TechGridStep, y);
+            if (!TechOccupied(set, cand, null))
+                return cand;
+
+            // ③ 这一行前后 64 单位都被占满了（树的行尾已经很远）：换行。
+            //    列沿用创世之书的分支习惯（前置右边一列），行按它的行距 4 上下找。
+            for (int k = 1; k <= C.TechRowFallbackMax; k++)
+            {
+                Vector2 down = new Vector2(origin.x + C.TechGridStep, y - C.TechGridStep * k);
+                if (!TechOccupied(set, down, null))
+                    return down;
+                Vector2 up = new Vector2(origin.x + C.TechGridStep, y + C.TechGridStep * k);
+                if (!TechOccupied(set, up, null))
+                    return up;
+            }
+
             return new Vector2(origin.x, origin.y);
         }
 
@@ -575,11 +660,27 @@ namespace LogisticsHub
                 // 等级表：科技状态按 techStates 建，缺了会判成「不存在」而永远锁着。
                 EnsureTechState();
 
+                // 【0.9.56】再兜一次「研究站能不能研究」。这一位只在注册时写一次，
+                // 但它是整条研究链路的开关（LabComponent / FactorySystem / UILabWindow 三处过滤），
+                // 少了它科技就永远停在 0% 且界面写「缺少研究材料」。这里按 ID 再确认一遍，
+                // 顺便让日志一眼能看出「研究站可研究」这件事（之前没打，排查全靠翻原版代码）。
+                if (!tech.IsLabTech)
+                {
+                    tech.IsLabTech = true;
+                    Plugin.Log.LogWarning("科技 " + tech.ID + " 的 IsLabTech 不是 true，已强制改回 —— " +
+                                          "否则研究站不会研究它（进度恒 0%）");
+                }
+
                 Plugin.Log.LogInfo("科技预加载完成: " + tech.ID + "「" + tech.name + "」 页=" + tech.page +
                                    " 位置=(" + tech.Position.x + "," + tech.Position.y + ")" +
+                                   " 布局=" + (ModCompat.HasGenesis ? "创世之书（密排网格·接行端点）" : "原版（同行 ±8 格）") +
                                    " 前置=" + Len(tech.preTechArray) + " 后置=" + Len(tech.postTechArray) +
                                    " 解锁配方=" + Len(tech.unlockRecipeArray) +
                                    " 研究材料=" + Len(tech.itemArray) +
+                                   " 研究站可研究=" + (tech.IsLabTech ? "是" : "否") +
+                                   " hash=" + tech.HashNeeded +
+                                   " 材料数量=" + TechCostText(tech) +
+                                   " 单站约=" + (tech.HashNeeded / 3600) + "分" +
                                    " 图标=" + (tech.iconSprite != null ? "ok" : "空") +
                                    " 树线=" + DescribeTreeLine(tech));
             }
@@ -622,11 +723,23 @@ namespace LogisticsHub
                 bool collides = TechOccupied(LDB.techs, tech.Position, tech);
                 // 前置自己也可能被别的 mod 挪走（创世之书会把原版科技整体重排）：
                 // 那种情况下我们的坐标没变，但「离前置 4 格」这条关系断了，线会被拉成一条长横线。
+                //
+                // 【0.9.57】创世之书布局下这条判据不成立：它是密排网格，我们的节点被有意放在
+                // **前置所在行的端点**（可能隔十几个节点），格距本来就远大于 4。所以那里只判
+                // 「是不是还在同一行」—— 跨行才是真的没线（原版只画同行连线）。
+                bool genesis = ModCompat.HasGenesis;
                 bool detached = false;
                 if (pre != null)
                 {
-                    float d = Vector2.Distance(pre.Position, tech.Position);
-                    detached = Mathf.Abs(d - 4f) > 0.5f && Mathf.Abs(d - 5.66f) > 0.6f;
+                    if (genesis)
+                    {
+                        detached = Mathf.Abs(pre.Position.y - tech.Position.y) > 1f;
+                    }
+                    else
+                    {
+                        float d = Vector2.Distance(pre.Position, tech.Position);
+                        detached = Mathf.Abs(d - 4f) > 0.5f && Mathf.Abs(d - 5.66f) > 0.6f;
+                    }
                 }
 
                 if (!collides && !detached)
@@ -636,10 +749,20 @@ namespace LogisticsHub
                 Vector2 anchor = pre != null ? pre.Position : tech.Position;
                 tech.Position = FindTechSpot(anchor);
 
+                if (Vector2.Distance(from, tech.Position) < 0.01f)
+                {
+                    // 算出来还是原位（这一带已经摆不下了）：不反复刷警告，只说明现状。
+                    Plugin.Log.LogWarning("科技布局: " + tech.ID + " 位置 (" + from.x + "," + from.y + ") " +
+                                          "既不重叠也没法再挪（" +
+                                          (genesis ? "创世之书布局下同行已满" : "周边都被占") + "），保持不动");
+                    return;
+                }
+
                 Plugin.Log.LogWarning("科技布局: " + tech.ID + " (" + from.x + "," + from.y + ") " +
                                       (collides ? "与其它 mod 的节点重叠" : "离前置太远（前置被挪到 (" +
                                         anchor.x + "," + anchor.y + ")）") +
-                                      " → 改到 (" + tech.Position.x + "," + tech.Position.y + ")");
+                                      " → 改到 (" + tech.Position.x + "," + tech.Position.y + ")" +
+                                      (genesis ? "（创世之书布局：接在前置所在行的端点）" : ""));
             }
             catch (Exception e)
             {
@@ -796,10 +919,32 @@ namespace LogisticsHub
                     }
                 if (s.Length > 0)
                     s += " / ";
+                // 原版只给**同一行**（|Δy| < 10 px ≈ 0.2 格）的后置画流程线，跨行一律没有线。
+                // 所以这里直接写明「同行 / 跨行」，排查时不用再自己减 y。
                 s += pre.ID + ":后置=" + post.Length + (found ? "✓" : "✗") +
-                     " 格距=" + Vector2.Distance(pre.Position, tech.Position).ToString("0.#");
+                     " 格距=" + Vector2.Distance(pre.Position, tech.Position).ToString("0.#") +
+                     (Mathf.Abs(pre.Position.y - tech.Position.y) <= 1f ? " 同行" : " 跨行(无线)");
             }
             return s;
+        }
+
+        /// <summary>
+        /// 诊断用：把「每种矩阵要多少个」打出来。这个数不是写死的，而是
+        /// <c>HashNeeded × ItemPoints[i] / 3600</c>（与 <c>TechProto.Preload</c> 建 itemArray 同一公式），
+        /// 改了 HashNeeded / ItemPoints 之后一眼能确认实际成本。
+        /// </summary>
+        private static string TechCostText(TechProto tech)
+        {
+            if (tech?.ItemPoints == null || tech.ItemPoints.Length == 0)
+                return "无";
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < tech.ItemPoints.Length; i++)
+            {
+                if (i > 0)
+                    sb.Append('/');
+                sb.Append(tech.HashNeeded * tech.ItemPoints[i] / 3600);
+            }
+            return sb.ToString();
         }
 
         /// <summary>LDBTool 只把 proto 追加进 dataArray，不会调 Preload()，这里补齐。</summary>

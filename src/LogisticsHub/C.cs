@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.49";
+        public const string Version = "0.9.50";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -927,6 +927,54 @@ namespace LogisticsHub
         /// —— 没装任何加科技的 MOD 时直接跳过，不做无意义的全表扫描。
         /// </summary>
         public const int VanillaTechCount = 143;
+
+        /// <summary>
+        /// 本站科技的研究成本（0.9.58 重定）。
+        /// <para>
+        /// 原版科技的成本是「hash 需求」+「每 hash 消耗多少点矩阵」两个数一起定的：
+        /// <c>每种材料数量 = HashNeeded × ItemPoints / 3600</c>，而研究站上传速度固定
+        /// 60 hash/s（<c>labResearchSpeed × 60 × techSpeed</c>，默认 techSpeed=1）。
+        /// 所以 <c>ItemPoints</c> 决定「矩阵值多少钱」，<c>HashNeeded</c> 决定「研究多久」，
+        /// 两者不能各按各的意愿填 —— 0.9.19 就是只盯着「材料要 2400 个」，取了
+        /// ItemPoints=2400，结果每个矩阵只值 1.5 hash（原版 30~720），连带三个毛病：
+        /// ① 研究站开工门槛 <c>matrixServed[i] ≥ ItemPoints[i]</c> 变成每种 2400 个，
+        ///    没攒够就显示「矩阵不足」、速度 0（原版门槛只有 10~120 个）；
+        /// ② 满速消耗 <c>ItemPoints/3600 × 60</c> = 40 个/s/种，超过 MK3 传送带 30/s，
+        ///    边研究边掉库存，掉到门槛以下又停摆；
+        /// ③ 科技节点显示「算力 60/s · 剩余 3600 哈希」= 1 分钟，但实际要喂 7200 个矩阵，
+        ///    材料量是同阶段原版科技（1606：1200 个/种）的 6 倍，比例差 240 倍。
+        /// </para>
+        /// <para>
+        /// 现在按原版口径：ItemPoints=20/10/10（电磁多耗，能量/结构少耗，同 1604 的 [25,15] 思路），
+        /// HashNeeded=36000（原版有 8 条科技用这个值）→ 电磁 200 + 能量 100 + 结构 100，
+        /// 单站 10 分钟，门槛 20/10/10 个，消耗 0.33/0.17/0.17 个/s，一条带就够喂。
+        /// </para>
+        /// </summary>
+        public const long TechHashNeeded = 36000L;
+        /// <summary>每种矩阵的「点数」。材料数量 = TechHashNeeded × 本值 / 3600。与 Items 一一对应。</summary>
+        public static readonly int[] TechItemPoints = { 20, 10, 10 };
+
+        /// <summary>
+        /// 科技树格距：原版与创世之书**都是 4**。统计 143 条原版坐标，相邻前置/后继的位移是
+        /// (4,0) 92 次、(4,±4) 44 次、(4,±8) 9 次，没有一个是 2。节点卡宽 ≈456 px、行高 ≈192 px，
+        /// 原版连线长度算的是 <c>目标.x − (前置右边 + 140)</c>，格距不足 4 会算成负数（线消失）。
+        /// </summary>
+        public const int TechGridStep = 4;
+
+        /// <summary>
+        /// 创世之书布局下，同行最多往外扫几格找空位（4×16 = 64 单位）。
+        /// 原版树是稀疏的，同行 ±8 格（0.9.16 的 8 步）就够；创世之书把整棵树重排成**密排网格**
+        /// （实测一行连着排十几个节点，x 从 5 排到 57），±8 格经常整段都是别人的节点。
+        /// </summary>
+        public const int TechRowScanMax = 16;
+
+        /// <summary>
+        /// 创世之书布局下，同行实在挤不下时最多换几行（4×8 = 32 单位）。
+        /// 跨行节点原版不画流程线（<c>UITechNode.UpdateConnDynamic</c> 只认同行），
+        /// 所以这是「宁可不画线也别重叠」的最后手段，日志里会明确说明。
+        /// </summary>
+        public const int TechRowFallbackMax = 8;
+
         /// <summary>
         /// 原版「矿物利用」升级科技 ID（TechProto.INFINITE_MINE_TECH_ID）。
         /// 我们的钻孔直接读存档里的三个累计值（miningSpeedScale / miningCostRate / enemyDropScale），

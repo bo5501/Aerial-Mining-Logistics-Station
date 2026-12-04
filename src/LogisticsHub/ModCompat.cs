@@ -36,7 +36,10 @@ namespace LogisticsHub
             {
                 if (!_genesis.HasValue)
                 {
-                    bool? v = Probe(GenesisKey, null);
+                    // 创世之书的插件 GUID 是 org.LoShin.GenesisBook，程序集名却是 ProjectGenesis ——
+                    // 插件表还没填好时（我们在 Awake 里就注册 proto，实测那一刻 Chainloader.PluginInfos
+                    // 还是空的，日志里会打出「创世之书=未检测」），靠程序集名这一路兜底。
+                    bool? v = Probe(GenesisKey, null, "ProjectGenesis");
                     if (v.HasValue)
                     {
                         _genesis = v;
@@ -54,7 +57,7 @@ namespace LogisticsHub
             {
                 if (!_orbital.HasValue)
                 {
-                    bool? v = Probe(OrbitalKey, "DispatchSupplyShip");
+                    bool? v = Probe(OrbitalKey, "DispatchSupplyShip", "OrbitalRing");
                     if (v.HasValue)
                     {
                         _orbital = v;
@@ -65,34 +68,71 @@ namespace LogisticsHub
             }
         }
 
-        /// <summary>返回 null = 插件表还没填好，调用方下次再问（本次按「没有」处理）。</summary>
-        private static bool? Probe(string key, string patchProbe)
+        /// <summary>
+        /// 返回 null = 还没法下结论（插件表与程序集都还没就位），调用方下次再问（本次按「没有」处理）。
+        /// </summary>
+        private static bool? Probe(string key, string patchProbe, params string[] assemblyKeys)
         {
             try
             {
                 var infos = BepInEx.Bootstrap.Chainloader.PluginInfos;
-                if (infos == null || infos.Count == 0)
-                    return null;
 
-                foreach (var kv in infos)
+                if (infos != null && infos.Count > 0)
                 {
-                    string guid = kv.Key;
-                    if (!string.IsNullOrEmpty(guid) &&
-                        guid.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
-                        return true;
+                    foreach (var kv in infos)
+                    {
+                        string guid = kv.Key;
+                        if (!string.IsNullOrEmpty(guid) &&
+                            guid.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return true;
+                    }
                 }
 
                 if (!string.IsNullOrEmpty(patchProbe) &&
                     PatchOwnerContains(typeof(StationComponent), patchProbe, key))
                     return true;
 
-                return false;
+                // 【0.9.57】程序集兜底：插件表在「我们的 Awake」那一刻可能还没填（实测就是空的，
+                // 日志打「创世之书=未检测」），但它的程序集早就在 AppDomain 里了。
+                // 只用来判「有」；判「无」仍要求插件表已经填好，否则返回 null 让下次再问。
+                if (AssemblyLoaded(key) || AnyAssembly(assemblyKeys))
+                    return true;
+
+                return infos == null || infos.Count == 0 ? (bool?)null : false;
             }
             catch (Exception e)
             {
                 Plugin.Log.LogWarning("MOD 兼容检测（" + key + "）失败，按未安装处理：" + e.Message);
                 return false;
             }
+        }
+
+        private static bool AnyAssembly(string[] keys)
+        {
+            if (keys == null)
+                return false;
+            for (int i = 0; i < keys.Length; i++)
+                if (AssemblyLoaded(keys[i]))
+                    return true;
+            return false;
+        }
+
+        /// <summary>AppDomain 里有没有名字含 <paramref name="key"/> 的程序集（大小写不敏感）。</summary>
+        private static bool AssemblyLoaded(string key)
+        {
+            if (string.IsNullOrEmpty(key))
+                return false;
+            var asms = AppDomain.CurrentDomain.GetAssemblies();
+            for (int i = 0; i < asms.Length; i++)
+            {
+                string n;
+                try { n = asms[i].GetName().Name; }
+                catch { continue; }
+                if (!string.IsNullOrEmpty(n) &&
+                    n.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>

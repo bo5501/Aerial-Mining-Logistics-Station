@@ -18,7 +18,9 @@
   <PropertyGroup>
     <GameDir Condition="'$(GameDir)'==''">D:\Program Files (x86)\Steam\steamapps\common\Dyson Sphere Program</GameDir>
     <ManagedDir>$(GameDir)\DSPGAME_Data\Managed</ManagedDir>
-    <ProfileDir Condition="'$(ProfileDir)'==''">$(APPDATA)\r2modmanPlus-local\DysonSphereProgram\profiles\lianji-mod\BepInEx</ProfileDir>
+    <!-- 引用所在的 profile：lianji-mod 已废弃（2026-12-04 只剩 Default / ceshi），
+         测试档统一用 ceshi。要换档编译就 dotnet build -p:ProfileDir=... -->
+    <ProfileDir Condition="'$(ProfileDir)'==''">$(APPDATA)\r2modmanPlus-local\DysonSphereProgram\profiles\ceshi\BepInEx</ProfileDir>
   </PropertyGroup>
 
   <ItemGroup>
