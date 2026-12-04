@@ -11,7 +11,8 @@ namespace LogisticsHub
     ///   stationMaxShipCount  → workShipDatas / shipDiskPos / shipRenderers 的长度，也就是泊位数
     ///   stationMaxItemKinds  → storage 槽数（原版 needs 只喂 0..4，所以保持 5）
     ///   stationMaxItemCount  → 每格容量（+ 科技附加仓储）
-    ///   stationMaxEnergyAcc  → 站内能量池上限（每艘船起飞 6,000,000，50 艘要留足池子）
+    ///   stationMaxEnergyAcc  → 站内能量池上限（每艘船起飞 6,000,000，50 艘要留足池子；
+    ///                          装星环时降到它星门的判定线 12 GJ，见 OrbitalRingCompat）
     ///   stationDronePos      → 物流机停靠点
     ///   stationShipPos       → 飞船盘中心（多层泊位由此展开）
     ///   isStellarStation     → 星际站：才允许装翘曲器、才参与跨星系运输
@@ -88,7 +89,9 @@ namespace LogisticsHub
             _desc.stationMaxItemKinds = C.MaxItemKinds;
             _desc.stationMaxDroneCount = C.MaxDrones;
             _desc.stationMaxShipCount = C.MaxShips; // 50 艘 —— 上限受 idleShipIndices(ulong) 约束，最大 64
-            _desc.stationMaxEnergyAcc = C.MaxEnergyAcc;
+            // 装星环（OrbitalRing）时用它星门的判定线 12 GJ，否则 30 GJ。这里只是初值：
+            // 已建站 / 老存档由 StationDrill 每帧对齐，检测结果晚到也能纠正回来。
+            _desc.stationMaxEnergyAcc = OrbitalRingCompat.EnergyAcc;
             _desc.stationDronePos = new Vector3(0f, C.DroneDockY, 0f);
             _desc.stationShipPos = new Vector3(0f, C.ShipDockY, 0f);
 

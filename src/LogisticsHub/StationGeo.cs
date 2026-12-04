@@ -39,9 +39,9 @@ namespace LogisticsHub
     /// </summary>
     internal static class StationGeo
     {
-        private static readonly System.Collections.Generic.HashSet<int> _cleaned =
-            new System.Collections.Generic.HashSet<int>();
-        private static int _planetId = -1;
+        /// <summary>【0.9.48】已回收过残留机组的站：键改成 (行星, 实体)，多行星同时跑不会互相误判。</summary>
+        private static readonly System.Collections.Generic.HashSet<long> _cleaned =
+            new System.Collections.Generic.HashSet<long>();
         private static bool _failed;
 
         /// <summary>本站是否还残留着 0.9.5 的发电机组（面板/日志用）。</summary>
@@ -81,13 +81,8 @@ namespace LogisticsHub
             if (factory.entityPool == null || sc.entityId >= factory.entityPool.Length)
                 return;
 
-            int pid = factory.planet != null ? factory.planet.id : 0;
-            if (pid != _planetId)
-            {
-                _planetId = pid;
-                _cleaned.Clear();
-            }
-            if (_cleaned.Contains(sc.entityId))
+            long key = StationKey.Of(factory, sc.entityId);
+            if (_cleaned.Contains(key))
                 return;
 
             PowerSystem ps = factory.powerSystem;
@@ -97,12 +92,12 @@ namespace LogisticsHub
             try
             {
                 RemoveLegacy(factory, ps, sc.entityId);
-                _cleaned.Add(sc.entityId);
+                _cleaned.Add(key);
             }
             catch (System.Exception e)
             {
                 // 回收失败只影响「点击弹出哪个窗口」，不该拖累采矿/发电
-                _cleaned.Add(sc.entityId);
+                _cleaned.Add(key);
                 Plugin.Log.LogWarning("回收残留发电机组失败（不影响采矿）: " + e.Message);
             }
         }

@@ -75,6 +75,44 @@ namespace LogisticsHub
             get { return Mathf.RoundToInt((EnergyWeaponMul - 1f) * 100f); }
         }
 
+        // ================= 【0.9.56】能量武器科技等级 =================
+        //
+        // 玩家要求「检测当前 科技 → 升级 → 能量武器伤害 的等级是多少，并把对应的
+        // 增强加到攻击上」。伤害那一半 0.9.38 就已经在乘 energyDamageScale 了
+        // （面板 / 日志 / 实际开火三处同口径），缺的是**把等级本身检测出来**：
+        // 之前面板只写「能量+180%」，玩家没法把它和升级页上的 Lv18 对上。
+        //
+        // 这条科技在原版是无限科技（TechProto.MaxLevel = 10000），每升一级在
+        // GameHistoryData.UnlockTechFunction 的 case 62 里往 energyDamageScale
+        // 累加 UnlockValues[i]（原版配的就是 0.1 = +10%），所以：
+        //   等级 = round((energyDamageScale − 1) ÷ 每级加成)
+        //
+        // 【为什么不用 TechState.curLevel 当主值】
+        // 0.9.55 的实机日志已经把这个问题摆出来了 —— 同一种「无限科技」，
+        // 采矿 3606 的 curLevel 一直停在 protoLevel（6），可 miningSpeedScale 已经
+        // 涨到 1.30（实际生效 3 级）。也就是说「科技页上记的级数」和「效果叠了几层」
+        // 在某些存档 / 别的 mod 下并不同步。面板上的等级必须和**实际打出去的伤害**
+        // 对得上，所以主值走倍率反推；TechState 的值只进日志做诊断（见 eCur / eBase）。
+
+        /// <summary>
+        /// 当前「能量武器伤害」科技等级（0 = 一级没升）。
+        /// 口径：<c>round((history.energyDamageScale − 1) ÷ 每级加成)</c>，
+        /// 与面板伤害、实际开火乘的是同一个倍率，不会出现「写 Lv18、打的却是 ×2.2」。
+        /// </summary>
+        public static int EnergyTechLevel { get; private set; }
+
+        /// <summary>该科技在 LDB 里的 ID（运行时扫 UnlockFunction = 62 得到，0 = 没找到）。</summary>
+        public static int EnergyTechId { get; private set; }
+
+        /// <summary>每级加成（原版 0.1 = +10%），直接读 <c>TechProto.UnlockValues</c>。</summary>
+        public static float EnergyTechStep { get; private set; } = 0.1f;
+
+        /// <summary>该科技的等级上限（原版 10000，只是日志诊断用）。</summary>
+        public static int EnergyTechMaxLevel { get; private set; }
+
+        /// <summary>TechState 里记的等级（curLevel − protoLevel），只用于和主值对账。</summary>
+        public static int EnergyTechLevelRaw { get; private set; }
+
         /// <summary>
         /// 自动采矿格的**每格**仓储容量（0.9.19）。跟「矿物利用」等级绑定：
         /// 科技研究完成（Lv0）= 2 万，每级 +3 万，Lv16 到顶 50 万（= <c>C.MaxItemCount</c>）。
@@ -109,6 +147,74 @@ namespace LogisticsHub
         private static bool _logged;
         private static bool _errLogged;
 
+        // ---- 0.9.56：能量武器科技（运行时从 LDB 扫出来，不写死 techId）----
+        /// <summary>UnlockTechFunction 里「能量武器伤害」那一条：<c>energyDamageScale += value</c>。</summary>
+        private const int EnergyFunc = 62;
+        /// <summary>
+        /// 无限科技（出现在「升级」页、可以无限点）的 MaxLevel 远大于普通科技。
+        /// 原版 3606 与能量武器都是 10000，这里取 100 作分界 ——
+        /// 一次性科技也配了 62 的话（比如某个 +10% 的普通研究）不能被当成等级来源。
+        /// </summary>
+        private const int InfiniteMaxLevel = 100;
+
+        private static int _energyTechId;
+        private static int _energyTechBase;
+        private static float _energyTechStep = 0.1f;
+        private static bool _energyTechMissing;
+        private static bool _energyTechMismatchLogged;
+
+        /// <summary>
+        /// 扫 <c>LDB.techs</c> 找「UnlockFunction 含 62、且 MaxLevel 很大」那一条。
+        ///
+        /// 不写死 techId 的原因和 0.9.38 一样：本站从 0.9.25 起就吃过「自造绑定」
+        /// 的亏（当时绑的是矿物利用，科技页上根本没有那条说明）。这次只认原版
+        /// 数据里的字段，换语言 / 别的 mod 改了数值都能跟上。
+        /// </summary>
+        private static void FindEnergyTech()
+        {
+            try
+            {
+                TechProto[] ta = LDB.techs.dataArray;
+                if (ta == null)
+                    return;                       // LDB 还没就绪：下次刷新再扫
+
+                for (int i = 0; i < ta.Length; i++)
+                {
+                    TechProto p = ta[i];
+                    if (p == null || p.UnlockFunctions == null)
+                        continue;
+
+                    int k = -1;
+                    for (int j = 0; j < p.UnlockFunctions.Length; j++)
+                    {
+                        if (p.UnlockFunctions[j] == EnergyFunc)
+                        {
+                            k = j;
+                            break;
+                        }
+                    }
+                    if (k < 0 || p.MaxLevel < InfiniteMaxLevel)
+                        continue;
+
+                    _energyTechId = p.ID;
+                    _energyTechBase = p.Level;
+                    // 每级加成：原版配 0.1（+10%）。只在数值正常时采用，否则留 0.1 兜底。
+                    double v = (p.UnlockValues != null && k < p.UnlockValues.Length)
+                        ? p.UnlockValues[k] : 0.1;
+                    _energyTechStep = (v > 0.0001 && v < 10.0) ? (float)v : 0.1f;
+                    return;
+                }
+
+                _energyTechMissing = true;         // 这份 LDB 里确实没有：别再每 2 s 扫一遍
+                Plugin.Log.LogWarning("能量武器科技: LDB 里没找到 UnlockFunction=62 的无限科技，" +
+                                      "等级改由 energyDamageScale ÷ 0.1 反推");
+            }
+            catch (System.Exception e)
+            {
+                Plugin.Log.LogError("能量武器科技扫描失败（等级改为倍率反推）: " + e);
+            }
+        }
+
         /// <summary>节流刷新；第一次调用一定刷新。</summary>
         public static void Refresh(float now)
         {
@@ -123,6 +229,9 @@ namespace LogisticsHub
             // 0.9.38：能量武器倍率（原版「能量武器伤害」升级的累计值，初始 1.00）
             float energy = 1f;
             int cur = 0, maxLv = 0, baseLv = 0, lvTech = 0, lvBySpeed = 0;
+            // 0.9.56：能量武器科技（升级页那条无限科技）的检测结果
+            int eId = 0, eMaxLv = 0, eRawLv = 0, eCur = 0, eBase = 0;
+            float eStep = 0.1f;
 
             try
             {
@@ -173,6 +282,24 @@ namespace LogisticsHub
                     if (lvBySpeed - lv > 1 || lv - lvBySpeed > 1)
                         lv = lvBySpeed;
 
+                    // ---- 0.9.56：检测「科技 → 升级 → 能量武器伤害」这条无限科技 ----
+                    // LDB 是静态数据，扫到一次就缓存 ID / 每级加成 / 基线等级，之后只读 TechState。
+                    if (_energyTechId <= 0 && !_energyTechMissing)
+                        FindEnergyTech();
+
+                    if (_energyTechId > 0)
+                    {
+                        eId = _energyTechId;
+                        eBase = _energyTechBase;
+                        eStep = _energyTechStep;
+                        TechState ets = h.TechState(_energyTechId);
+                        eCur = ets.curLevel;
+                        eMaxLv = ets.maxLevel;
+                        eRawLv = eCur - eBase;
+                        if (eRawLv < 0)
+                            eRawLv = 0;
+                    }
+
                     read = true;
                 }
             }
@@ -203,9 +330,18 @@ namespace LogisticsHub
             if (energy > C.WeaponMulMax)
                 energy = C.WeaponMulMax;
 
+            // ---- 0.9.56：由倍率反推等级（和实际开火乘的是同一个数）----
+            // 每级 +10% 时：×2.80 → Lv18。LDB 没给 step 时按 0.1（原版配置）。
+            if (eStep < 0.0001f)
+                eStep = 0.1f;
+            int eLv = Mathf.RoundToInt((energy - 1f) / eStep);
+            if (eLv < 0)
+                eLv = 0;
+
             bool first = !_logged;
             bool changed = lv != Level || first;
             bool mulChanged = Mathf.Abs(energy - EnergyWeaponMul) > 0.0005f || first;
+            bool eLvChanged = eLv != EnergyTechLevel || first;
             Level = lv;
             // 对无限科技（3606）来说 `TechState.unlocked` 只有升到满级才是 true，
             // 所以「已解锁」要再加上「已经升过至少一级」这一条 —— 面板用它区分
@@ -214,6 +350,11 @@ namespace LogisticsHub
             SpeedMul = spd;
             CostMul = cost;
             EnergyWeaponMul = energy;
+            EnergyTechLevel = eLv;
+            EnergyTechId = eId;
+            EnergyTechStep = eStep;
+            EnergyTechMaxLevel = eMaxLv;
+            EnergyTechLevelRaw = eRawLv;
             _logged = true;
 
             if (changed)
@@ -235,11 +376,15 @@ namespace LogisticsHub
             }
             // 0.9.38：能量武器单独一行 —— 它跟矿物利用是两条完全不同的科技，
             // 混在「采矿科技」那行里会让人以为升级 3606 也能提伤害。
-            if (mulChanged)
+            // 0.9.56：把「科技等级」一起写出来（之前只有倍率，玩家没法跟升级页对账）。
+            if (mulChanged || eLvChanged)
             {
                 // 0.9.45：和面板/实际开火同口径 —— 再乘一层玩家配置 Turret/DamageMul。
-                Plugin.Log.LogInfo("能量武器: ×" + energy.ToString("0.00") +
-                                   "（原版「能量武器伤害」升级，每级 +10%）" +
+                Plugin.Log.LogInfo("能量武器: 科技 Lv" + eLv +
+                                   (eId > 0 ? "（id=" + eId + "）" : "（id 未找到）") +
+                                   " ×" + energy.ToString("0.00") +
+                                   "（「升级 → 能量武器伤害」每级 +" +
+                                   (eStep * 100f).ToString("0.#") + "%）" +
                                    (Mathf.Abs(Plugin.DamageMul - 1f) > 0.001f
                                        ? " × 配置 " + Plugin.DamageMul.ToString("0.00")
                                        : "") +
@@ -247,7 +392,19 @@ namespace LogisticsHub
                                    Mathf.RoundToInt(C.TurretDamage * energy * Plugin.DamageMul) +
                                    " · 电浆单发 " +
                                    Mathf.RoundToInt(C.TurretDamageSpace * energy * Plugin.DamageMul) +
-                                   "　[history.energyDamageScale=" + energy.ToString("0.000") + "]");
+                                   "　[history.energyDamageScale=" + energy.ToString("0.000") +
+                                   " step=" + eStep.ToString("0.000") +
+                                   " curLevel=" + eCur + " protoLevel=" + eBase +
+                                   " techStateLv=" + eRawLv + " maxLevel=" + eMaxLv + "]");
+                // 两套口径对不上时说清楚以谁为准 —— 和矿物利用那行的 lvTech / lvBySpeed 同构。
+                if (eId > 0 && Mathf.Abs(eRawLv - eLv) > 1 && !_energyTechMismatchLogged)
+                {
+                    _energyTechMismatchLogged = true;
+                    Plugin.Log.LogWarning("能量武器: TechState 记的等级（" + eRawLv +
+                                          "）与倍率反推的等级（" + eLv + "）不同步，" +
+                                          "面板/伤害一律按后者（energyDamageScale）算 —— " +
+                                          "这个存档的科技数据可能被别的 mod / 沙盒改过");
+                }
             }
         }
     }

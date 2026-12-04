@@ -608,6 +608,11 @@ namespace LogisticsHub
             if (tech == null || LDB.techs?.dataArray == null)
                 return;
 
+            // 【0.9.58】没装任何「加科技」的 MOD 时这一遍没有意义：表里只有原版 + 本站一条，
+            // 不存在跨 MOD 重叠，也不存在前置被别人挪走。表里科技条数超过「原版 + 我们」才排查。
+            if (CountTechs(LDB.techs.dataArray) <= C.VanillaTechCount + 1)
+                return;
+
             try
             {
                 TechProto pre = tech.PreTechs != null && tech.PreTechs.Length > 0
@@ -640,6 +645,16 @@ namespace LogisticsHub
             {
                 Plugin.Log.LogWarning("科技布局检查失败（保持原坐标）: " + e.Message);
             }
+        }
+
+        /// <summary>数科技表里的非空条目（dataArray 可能带空洞）。</summary>
+        private static int CountTechs(TechProto[] data)
+        {
+            int n = 0;
+            for (int i = 0; i < data.Length; i++)
+                if (data[i] != null)
+                    n++;
+            return n;
         }
 
         /// <summary>
@@ -926,8 +941,15 @@ namespace LogisticsHub
         // ---------------- 制造窗口 8×14 格子 ----------------
 
         /// <summary>
-        /// 给 item / recipe 挑一个原版能画出来的格子：GridIndex = 2000 + 行×100 + 列（行、列 1 起），
-        /// 行 ≤ 8、列 ≤ 14。从最底行往上找空格，尽量不挤占原版建筑。
+        /// 给 item / recipe 挑一个原版能画出来的格子：GridIndex = 2000 + 行×100 + 列（行、列 1 起）。
+        /// 从最底行往上找空格，尽量不挤占原版建筑。
+        ///
+        /// 【0.9.45c】只往「行 1~7、列 1~14」里放：创世之书（ProjectGenesis）用 Transpiler 把
+        /// `UIReplicatorWindow.RefreshRecipeIcons` 里的 `num2 &lt; 8 &amp;&amp; num3 &lt; 14`
+        /// 改成了 `&lt; 7 &amp;&amp; &lt; 17`（制造窗口变成 7 行 × 17 列）。
+        /// 我们原来从最底行（行 8）往上挑，格子落在 2801 —— 行 8 在创世之书的布局里
+        /// **根本不会被绘制**，于是「合成器 / 手动制作」里找不到本站的图标。
+        /// 行 1~7 × 列 1~14 是两种布局的交集，装不装创世之书都能显示。
         /// </summary>
         private static void FixGridCell(ItemProto item, RecipeProto recipe)
         {
@@ -940,9 +962,34 @@ namespace LogisticsHub
                 Mark(LDB.items.dataArray, used, item);
                 Mark(LDB.recipes.dataArray, used, recipe);
 
+                // 装了创世之书才需要躲开第 8 行（它把行数 Transpiler 成 7，行 8 的格子不绘制）；
+                // 没装就按原版 8 行挑，不做任何收缩。
+                bool genesis = ModCompat.HasGenesis;
+                bool orbital = ModCompat.HasOrbitalRing;
+                int rows = genesis ? Mathf.Min(C.GridRows, C.GridSafeRows) : C.GridRows;
+                int cols = genesis ? Mathf.Min(C.GridCols, C.GridSafeCols) : C.GridCols;
+
                 int pickRow = -1, pickCol = -1, free = 0;
-                for (int r = C.GridRows - 1; r >= 0 && pickRow < 0; r--)
-                    for (int c = 0; c < C.GridCols; c++)
+
+                // 【0.9.58】只有星环需要「先试固定格」：它的格位写死在 data/*.json 里，
+                // 若比我们晚注册，Mark() 看不到它占的格，纯扫描会把共用的格子用掉
+                // （2701 就是被它数据占着）。创世与原版都是运行时布局，扫描结果就是真实占用，
+                // 不需要这一步 —— 所以这段只在 HasOrbitalRing 时执行。
+                bool preferFree = false;
+                if (orbital)
+                {
+                    int pr = (C.GridIndex - C.GridType * 1000) / 100 - 1;
+                    int pc = C.GridIndex % 100 - 1;
+                    preferFree = pr >= 0 && pr < rows && pc >= 0 && pc < cols && !used[pr, pc];
+                    if (preferFree)
+                    {
+                        pickRow = pr;
+                        pickCol = pc;
+                    }
+                }
+
+                for (int r = rows - 1; r >= 0; r--)
+                    for (int c = 0; c < cols; c++)
                         if (!used[r, c])
                         {
                             free++;
@@ -950,7 +997,7 @@ namespace LogisticsHub
                         }
                 if (pickRow < 0)
                 {
-                    Plugin.Log.LogError("制造窗口格子全满，无处安放");
+                    Plugin.Log.LogError("制造窗口格子全满（行 1~" + rows + " 列 1~" + cols + "），无处安放");
                     return;
                 }
 
@@ -966,7 +1013,9 @@ namespace LogisticsHub
                         sb.Append(used[r, c] ? 'o' : '.');
                 }
                 Plugin.Log.LogInfo("制造窗口格子: 落在 行" + (pickRow + 1) + " 列" + (pickCol + 1) +
-                                   " → GridIndex=" + gi + "（该页空格 " + free + " 个）" + sb);
+                                   " → GridIndex=" + gi + "（该页空格 " + free + " 个·行上限 " + rows +
+                                   "·创世之书=" + (genesis ? "有" : "无") +
+                                   (preferFree ? "·用星环固定格" : "·按实际占用扫描") + "）" + sb);
             }
             catch (Exception e)
             {

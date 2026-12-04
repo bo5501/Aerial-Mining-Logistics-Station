@@ -26,59 +26,61 @@ namespace LogisticsHub
     /// </summary>
     internal static class StationDrill
     {
-        private static readonly Dictionary<int, bool> _powered = new Dictionary<int, bool>();
-        private static readonly Dictionary<int, bool> _grid = new Dictionary<int, bool>();
-        private static readonly Dictionary<int, bool> _filled = new Dictionary<int, bool>();
-        private static readonly Dictionary<int, bool> _migrated = new Dictionary<int, bool>();
-        private static readonly Dictionary<int, float> _strength = new Dictionary<int, float>();
-        private static readonly Dictionary<int, float> _acc = new Dictionary<int, float>();
-        private static readonly Dictionary<int, float> _fillAcc = new Dictionary<int, float>();
+        private static readonly Dictionary<long, bool> _powered = new Dictionary<long, bool>();
+        private static readonly Dictionary<long, bool> _grid = new Dictionary<long, bool>();
+        private static readonly Dictionary<long, bool> _filled = new Dictionary<long, bool>();
+        private static readonly Dictionary<long, bool> _migrated = new Dictionary<long, bool>();
+        private static readonly Dictionary<long, float> _strength = new Dictionary<long, float>();
+        private static readonly Dictionary<long, float> _acc = new Dictionary<long, float>();
+        private static readonly Dictionary<long, float> _fillAcc = new Dictionary<long, float>();
         /// <summary>自动矿格容量的刷新计时器（1 s 一轮，独立于首次配货）。</summary>
-        private static readonly Dictionary<int, float> _capAcc = new Dictionary<int, float>();
+        private static readonly Dictionary<long, float> _capAcc = new Dictionary<long, float>();
         /// <summary>每个站上一次写进去的自动格容量，用来判断「要不要打日志 / 要不要重写」。</summary>
-        private static readonly Dictionary<int, int> _capNow = new Dictionary<int, int>();
+        private static readonly Dictionary<long, int> _capNow = new Dictionary<long, int>();
         /// <summary>地热充能的余数累加器 —— 每帧的功率×dt 远小于 1 J 之外，不累加会全被截断成 0。</summary>
-        private static readonly Dictionary<int, double> _geoAcc = new Dictionary<int, double>();
-        private static int _planetId = -1;
+        private static readonly Dictionary<long, double> _geoAcc = new Dictionary<long, double>();
         private static bool _failed;
         private static bool _loggedPower;
+
+        /// <summary>
+        /// 能量池上限对齐：平时 30 GJ；装星环（OrbitalRing）时用它的星门判定线 12 GJ
+        /// （它判的是 <c>energyMax == 12 GJ</c> 才准翘曲，30 GJ 反而被拦）。
+        /// 每帧一个 long 比较，代价可忽略。与钻孔开关解耦 —— 见 Tick 开头。
+        /// 新站初值走 PrefabDesc.stationMaxEnergyAcc，老存档读回来的值靠这里纠正。
+        /// </summary>
+        private static void EnsureEnergyAcc(StationComponent sc)
+        {
+            long eAcc = OrbitalRingCompat.EnergyAcc;
+            if (sc.energyMax != eAcc)
+            {
+                Plugin.Log.LogInfo("站内能量池: 站 id=" + sc.id + " " + sc.energyMax +
+                                   " J → " + eAcc + " J");
+                sc.energyMax = eAcc;
+            }
+            // 上限被调小时（30 → 12 GJ）把溢出的电量截回去，避免 energy > energyMax。
+            if (sc.energy > sc.energyMax)
+                sc.energy = sc.energyMax;
+        }
 
         /// <summary>每帧调用（在 StationMiner.Tick 之前，采矿要用这里的发电/强度结果）。</summary>
         public static void Tick(PlanetFactory factory, StationComponent sc, Vector3 pos, Quaternion rot, float dt)
         {
+            // 能量池上限与「钻孔开关」无关：玩家把钻孔关了（EnableDrill=false）也照样要跨星系派船，
+            // 装星环时池子必须对齐到它的判定线 12 GJ —— 所以这一步放在早退之前。
+            if (factory != null && sc != null && sc.id > 0)
+                EnsureEnergyAcc(sc);
+
             if (_failed || !C.EnableDrill || factory == null || sc == null || sc.id <= 0)
                 return;
 
             try
             {
-                int pid = factory.planet != null ? factory.planet.id : 0;
-                if (pid != _planetId)
-                {
-                    _planetId = pid;
-                    _powered.Clear();
-                    _grid.Clear();
-                    _filled.Clear();
-                    _migrated.Clear();
-                    _strength.Clear();
-                    _acc.Clear();
-                    _fillAcc.Clear();
-                    _capAcc.Clear();
-                    _capNow.Clear();
-                    _geoAcc.Clear();
-                    StationNuclear.Clear();
-                }
+                // 【0.9.48】不再按行星清空缓存：键里已经带了 planet.id（StationKey），
+                // 多个行星的站可以同时存在。原来这段「换行星就 Clear()」在全星系驱动下
+                // 会被每帧反复触发（A→B→A），缓存全部失效、还互相踩键。
+                long key = StationKey.Of(factory, sc.entityId);
 
-                int key = sc.entityId;
-
-                // ---- 0) 能量池上限：0.9.9 从 800 MJ 提到 30 GJ ----
-                // 新站走 PrefabDesc.stationMaxEnergyAcc，老存档的 energyMax 是从存档读回来的，
-                // 所以这里每帧对一次（一个 long 比较，代价可以忽略）。
-                if (sc.energyMax != C.MaxEnergyAcc)
-                {
-                    Plugin.Log.LogInfo("站内能量池: 站 id=" + sc.id + " " + sc.energyMax +
-                                       " J → " + C.MaxEnergyAcc + " J");
-                    sc.energyMax = C.MaxEnergyAcc;
-                }
+                // ---- 0) 能量池上限已由开头的 EnsureEnergyAcc() 对齐（与钻孔开关无关）----
 
                 // ---- 0b) 接电网：修 plug 点 + 无线覆盖兜底（详见 StationPower）----
                 StationPower.Ensure(factory, sc);
@@ -124,6 +126,12 @@ namespace LogisticsHub
                 _powered.TryGetValue(key, out was);
                 _powered[key] = on;
 
+                // ---- 2b) 塔顶「未接电源」图标：原版只看 networkId，不看站内电池 ----
+                //      本站靠地热/核电自持、常常不在任何电网里，原版会给它挂一个
+                //      「未接电源」（SignData.NO_POWER_CONN）—— 站明明满功率在挖矿。
+                //      这里把它改写成真实状态（通电 0 / 断电 2）。
+                StationPower.SyncSign(factory, sc, on);
+
                 if (!on)
                     return;                      // 断电且地热不够：不采矿、不开盾
 
@@ -139,7 +147,7 @@ namespace LogisticsHub
                                            : (self ? "地热自供电" : "核电（" + StationNuclear.FuelName(sc) +
                                               " " + StationNuclear.FuelCount(sc) + " 根）")) +
                                        " 地热强度=" + geo.ToString("0.00") +
-                                       " 地热发电=" + GeoPowerMw(key).ToString("0.00") + "MW（直充站内电池，" +
+                                       " 地热发电=" + (C.GeoPowerPerSec * MiningTech.GeoMul * geo / 1e6f).ToString("0.00") + "MW（直充站内电池，" +
                                        "矿物利用 ×" + MiningTech.GeoMul.ToString("0.00") + "）" +
                                        (nuke ? " 核电=" + StationNuclear.PowerMw.ToString("0.#") + "MW" : ""));
                 }
@@ -197,32 +205,63 @@ namespace LogisticsHub
 
         public static void Forget(int entityId)
         {
-            _powered.Remove(entityId);
-            _grid.Remove(entityId);
-            _filled.Remove(entityId);
-            _migrated.Remove(entityId);
-            _strength.Remove(entityId);
-            _acc.Remove(entityId);
-            _fillAcc.Remove(entityId);
-            _capAcc.Remove(entityId);
-            _capNow.Remove(entityId);
-            _geoAcc.Remove(entityId);
+            // 【0.9.48】键是 (行星, 实体)，拆站时行星可能已经不是本地行星了 ——
+            // 按实体号把所有行星里的这一条都清掉（站数很少，遍历代价可忽略）。
+            Prune(_powered, entityId);
+            Prune(_grid, entityId);
+            Prune(_filled, entityId);
+            Prune(_migrated, entityId);
+            Prune(_strength, entityId);
+            Prune(_acc, entityId);
+            Prune(_fillAcc, entityId);
+            Prune(_capAcc, entityId);
+            Prune(_capNow, entityId);
+            Prune(_geoAcc, entityId);
             StationNuclear.Forget(entityId);
             StationPower.Forget(entityId);
         }
 
-        /// <summary>这个站现在能不能工作（电网通电 或 地热自供电）。</summary>
-        public static bool Powered(int entityId)
+        private static void Prune<T>(Dictionary<long, T> d, int entityId)
         {
-            bool v;
-            return _powered.TryGetValue(entityId, out v) && v;
+            if (d.Count == 0)
+                return;
+            _tmpKeys.Clear();
+            foreach (long k in d.Keys)
+                if (StationKey.Entity(k) == entityId)
+                    _tmpKeys.Add(k);
+            for (int i = 0; i < _tmpKeys.Count; i++)
+                d.Remove(_tmpKeys[i]);
+            _tmpKeys.Clear();
+        }
+
+        private static readonly List<long> _tmpKeys = new List<long>(8);
+
+        /// <summary>
+        /// 这个站现在能不能工作（电网通电 或 地热自供电）。
+        /// <paramref name="planetId"/> 给 -1 = 任意行星（面板 / 旧调用），给了就精确匹配。
+        /// </summary>
+        public static bool Powered(int entityId, int planetId = -1)
+        {
+            return Find(_powered, entityId, planetId);
         }
 
         /// <summary>电网是不是在给它供电（不看地热）。面板要区分「电网友好 / 靠地热自己顶」。</summary>
-        public static bool GridOn(int entityId)
+        public static bool GridOn(int entityId, int planetId = -1)
         {
-            bool v;
-            return _grid.TryGetValue(entityId, out v) && v;
+            return Find(_grid, entityId, planetId);
+        }
+
+        private static bool Find(Dictionary<long, bool> d, int entityId, int planetId)
+        {
+            foreach (KeyValuePair<long, bool> kv in d)
+            {
+                if (StationKey.Entity(kv.Key) != entityId)
+                    continue;
+                if (planetId >= 0 && StationKey.Planet(kv.Key) != planetId)
+                    continue;
+                return kv.Value;
+            }
+            return false;
         }
 
         /// <summary>
@@ -233,16 +272,24 @@ namespace LogisticsHub
         {
             if (sc == null)
                 return false;
-            if (C.EnableDrill && _powered.ContainsKey(sc.entityId))
-                return Powered(sc.entityId);
+            long wkey = StationKey.Of(factory, sc.entityId);
+            if (C.EnableDrill && _powered.ContainsKey(wkey))
+                return Powered(sc.entityId, factory != null && factory.planet != null ? factory.planet.id : -1);
             return IsPowered(factory, sc);
         }
 
         /// <summary>当前站的地热强度（未采样时为 0）。断电也会采样，面板据此给建议。</summary>
-        public static float StrengthOf(int entityId)
+        public static float StrengthOf(int entityId, int planetId = -1)
         {
-            float s;
-            return _strength.TryGetValue(entityId, out s) ? s : 0f;
+            foreach (KeyValuePair<long, float> kv in _strength)
+            {
+                if (StationKey.Entity(kv.Key) != entityId)
+                    continue;
+                if (planetId >= 0 && StationKey.Planet(kv.Key) != planetId)
+                    continue;
+                return kv.Value;
+            }
+            return 0f;
         }
 
         /// <summary>
@@ -252,15 +299,15 @@ namespace LogisticsHub
         /// Lv20 到顶（×4）= 120 MW。面板读数、功率算式、`物流站已启动` 日志都读这里，
         /// 所以改系数不会出现「显示一个数、实际发另一个数」的两份口径。
         /// </summary>
-        public static float GeoPowerMw(int entityId)
+        public static float GeoPowerMw(int entityId, int planetId = -1)
         {
-            return C.GeoPowerPerSec * MiningTech.GeoMul * StrengthOf(entityId) / 1e6f;
+            return C.GeoPowerPerSec * MiningTech.GeoMul * StrengthOf(entityId, planetId) / 1e6f;
         }
 
         /// <summary>采矿倍率：1.0 ~ C.GeoMineBoostMax（地热越强钻孔越快）。</summary>
-        public static float MineBoost(int entityId)
+        public static float MineBoost(int entityId, int planetId = -1)
         {
-            float s = StrengthOf(entityId);
+            float s = StrengthOf(entityId, planetId);
             return Mathf.Clamp(s, 1f, C.GeoMineBoostMax);
         }
 
@@ -275,7 +322,7 @@ namespace LogisticsHub
         /// 为什么用 double 累加：一帧只有 16 ms，2 MW × 0.016 = 32 000 J，虽然够大，
         /// 但低强度时（0.5 MW）也常有被截断的情况；累加器能保证长期不漏算。
         /// </summary>
-        private static void ChargeGeo(StationComponent sc, int key, float geo, float dt)
+        private static void ChargeGeo(StationComponent sc, long key, float geo, float dt)
         {
             if (sc.energyMax <= 0 || sc.energy >= sc.energyMax)
                 return;
@@ -399,7 +446,7 @@ namespace LogisticsHub
         ///   ③ 老存档的格子里可能已经存着超过新容量的货 —— 库存不动，只是不再进新货，
         ///      显示成「满格」，和原版把 max 调小是同一种表现。
         /// </summary>
-        private static void SyncAutoCap(StationComponent sc, int key, float dt)
+        private static void SyncAutoCap(StationComponent sc, long key, float dt)
         {
             float acc;
             _capAcc.TryGetValue(key, out acc);
@@ -480,9 +527,15 @@ namespace LogisticsHub
             if (slots <= 0)
                 return false;                     // 卡槽没扩到 20（老存档）：不自动填
 
+            // 【0.9.53】不再要求「右列全空」：塔顶大气可能先自动占了预留格，
+            // 这时矿照样要补进剩下的空格（以前这里一看到右列有货就整体放弃，
+            // 结果气体先占一格 → 矿物一格都不配）。
+            int free = 0;
             for (int i = from; i < st.Length; i++)
-                if (st[i].itemId > 0)
-                    return false;                 // 右列已有货：不再覆盖
+                if (st[i].itemId == 0)
+                    free++;
+            if (free <= 0)
+                return false;                     // 右列满了：没地方放，等玩家腾格子
 
             List<int> items = PlanetVeins(factory);
             if (items.Count == 0)
@@ -494,26 +547,33 @@ namespace LogisticsHub
             MiningTech.Refresh(Time.unscaledTime);        // 首次配货可能早于 SyncAutoCap 的 1 s 节流
             int cap = MiningTech.AutoSlotCap(extra);
             int full = C.MaxItemCount + extra;
-            int n = Mathf.Min(items.Count, slots);
+            // 【0.9.53】给大气留几格：本站塔顶会吸本行星的气体（创世之书下普通行星也有），
+            // 气体自动占右列。这里先按「本行星几种气体」预留，免得矿把 10 格一次占满。
+            int reserve = StationGas.ReserveSlots(factory, sc, slots);
+            int budget = Mathf.Max(0, free - reserve);
+            int n = Mathf.Min(items.Count, budget);
+            if (n <= 0)
+                return false;                     // 剩下的空格全留给气体：矿物不再抢
 
-            for (int i = 0; i < n; i++)
+            // 只往**空格**里放：气体可能已经先占了预留格，所以绝不清空/覆盖已有卡槽。
+            // 本地点对点喂给传送带、星际靠运输机出货：两路都设成「供应」，
+            // 站里一有矿就能被拉走（这正是「开始采矿供应」要的效果）。
+            // 非星际站的原版口径是把 remoteLogic 压成 None（见 PlanetTransport.SetStationStorage），
+            // 这里照同一条规则来，免得存档里留下一个永不生效的「星际供应」。
+            ELogisticStorage rem = sc.isStellar ? ELogisticStorage.Supply : ELogisticStorage.None;
+            int placed = 0;
+            for (int i = from; i < st.Length && placed < n; i++)
             {
-                // 本地点对点喂给传送带、星际靠运输机出货：两路都设成「供应」，
-                // 站里一有矿就能被拉走（这正是「开始采矿供应」要的效果）。
-                // 非星际站的原版口径是把 remoteLogic 压成 None（见 PlanetTransport.SetStationStorage），
-                // 这里照同一条规则来，免得存档里留下一个永不生效的「星际供应」。
-                ELogisticStorage rem = sc.isStellar ? ELogisticStorage.Supply : ELogisticStorage.None;
-                st[from + i] = new StationStore(items[i], 0, 0, 0, 0, cap,
-                                                ELogisticStorage.Supply, rem);
+                if (st[i].itemId != 0)
+                    continue;                     // 气体已占的格子跳过
+                st[i] = new StationStore(items[placed], 0, 0, 0, 0, cap,
+                                         ELogisticStorage.Supply, rem);
+                placed++;
             }
-            for (int i = from + n; i < st.Length; i++)
-            {
-                st[i].itemId = 0;
-                st[i].count = 0;
-                st[i].max = cap;
-                st[i].localLogic = ELogisticStorage.None;
-                st[i].remoteLogic = ELogisticStorage.None;
-            }
+            // 剩下的空格只补容量（max 是 0 时 UI 会显示成满格），不动物品
+            for (int i = from; i < st.Length; i++)
+                if (st[i].max <= 0)
+                    st[i].max = cap;
             // 左列空槽补容量：玩家往里放货时 max 是 0 会显示成满格
             for (int i = 0; i < from && i < st.Length; i++)
                 if (st[i].max <= 0)
@@ -523,9 +583,8 @@ namespace LogisticsHub
             int ocean = OceanItem(factory);
             int oil = OilItem(factory);
             sb.Append("钻孔已启动: 本星球资源 ").Append(items.Count).Append(" 种 → 自动填充右列 ")
-              .Append(n).Append(" 格（第 ").Append(from + 1).Append("~").Append(from + n)
-              .Append(" 格，每格 ").Append(cap).Append("）: ");
-            for (int i = 0; i < n; i++)
+              .Append(placed).Append(" 格: ");
+            for (int i = 0; i < placed; i++)
             {
                 ItemProto ip = LDB.items.Select(items[i]);
                 if (i > 0) sb.Append(" · ");
@@ -533,7 +592,10 @@ namespace LogisticsHub
                 if (ocean > 0 && items[i] == ocean) sb.Append("（海洋·无限）");
                 else if (oil > 0 && items[i] == oil) sb.Append("（油渗）");
             }
-            sb.Append("　| 左列 1~").Append(from).Append(" 格留给玩家手动配货");
+            sb.Append("　| 每格 ").Append(cap)
+              .Append("；左列 1~").Append(from).Append(" 格留给玩家手动配货");
+            if (reserve > 0)
+                sb.Append("；右列另留 ").Append(reserve).Append(" 格给塔顶大气（自动占位）");
             Plugin.Log.LogInfo(sb.ToString());
             return true;
         }
@@ -699,7 +761,7 @@ namespace LogisticsHub
             /// <summary>物品 id 列表：第 0 位是海洋资源（有的话），其后按剩余总储量降序。</summary>
             public readonly List<int> Items = new List<int>(16);
             public readonly Dictionary<int, long> Amount = new Dictionary<int, long>(16);
-            public readonly Dictionary<int, int> Areas = new Dictionary<int, int>(16);
+            public readonly Dictionary<long, int> Areas = new Dictionary<long, int>(16);
             /// <summary>海洋资源（水 / 硫酸）的物品 id，0 = 本星球没有海洋。</summary>
             public int OceanItem;
             /// <summary>矿脉总储量（不含海洋 —— 海洋是无限的，加进去会让总量失真）。</summary>

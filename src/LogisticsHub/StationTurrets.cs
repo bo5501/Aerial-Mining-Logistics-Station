@@ -43,6 +43,15 @@ namespace LogisticsHub
             // 模型本来就是三叉三管，只画中间一条，实机看上去像「三根管子只有一根在工作」。
             // 光束的网格 / 材质 / 流动动画 / 命中火花全由原版系统负责，我们只喂三个起点 + 一个终点。
             public int[] LaserId;
+            /// <summary>
+            /// 【0.9.64】这座站挂射线用的那个原版池（<c>skillSystem.turretLaserContinuous</c>）。
+            ///
+            /// 以前收射线一律走 <c>_ss</c>（Combat 里记的当前行星 SkillSystem），可池是
+            /// **每个 PlanetFactory 一份**：只要 `_ss` 因为任何原因不是这一份（换星球途中、
+            /// 行星重载、Combat 本帧没进…），`Stop` 就打在别的池上 —— 我们这条射线的
+            /// `fade` 永远停在 1，谁也不回收它。建的时候把池记下来，收的时候就一定收对。
+            /// </summary>
+            public DataPoolRenderer<LocalLaserContinuous> Pool;
             public float[] FireCd;
             public int[] TargetEnemy;      // 当前锁定的 enemyPool 索引，-1 为空
             public Tgt[] Candidates;       // 每 0.35 s 扫一次的结果
@@ -105,6 +114,38 @@ namespace LogisticsHub
         private SkillSystem _ss;
         private bool _laserLogged;
         private bool _laserErr;
+        /// <summary>0.9.64：收射线/扫孤儿时出错只报一次，免得刷屏。（0.9.69 起为静态，两路共用）</summary>
+        private static bool _laserStopErr;
+
+        /// <summary>
+        /// 【0.9.66】电磁干扰带借用的连续激光句柄 → 所属池。
+        /// 它们与炮塔射线签名完全相同（damage=0 / caster.id=0），所以
+        /// <see cref="SweepOrphanLasers"/> 必须按句柄跳过，否则每秒巡检会把它们当「无主射线」收掉。
+        ///
+        /// 【0.9.69】必须额外记住两样：
+        /// · <see cref="EmpBeamRef.Ss"/> —— <c>LocalLaserContinuous.Stop(ss)</c> 要拿 ss 去释放
+        ///   <c>hitEffects[hitIndex]</c> 里那条 <c>duration = -1</c>（永不过期）的命中粒子。
+        ///   0.9.68 传的是 null，Stop 里 `skillSystem.hitEffects[...]` 直接炸、命中粒子没人回收，
+        ///   每条被收掉的电弧都在原地留下一个永久的蓝色星芒 —— 就是玩家截图里那一片。
+        /// · <see cref="EmpBeamRef.Tick"/> —— 最后一次更新的逻辑帧。主人（StationEmp）如果因为
+        ///   站体被拆 / entityId 错位而不再更新，句柄就成了「有人认领但尸体」，
+        ///   扫孤儿会一直跳过它。超过 3 秒没更新就当作无主，交给扫孤儿收掉。
+        /// </summary>
+        private struct EmpBeamRef
+        {
+            public DataPoolRenderer<LocalLaserContinuous> Pool;
+            public SkillSystem Ss;
+            public long Tick;
+        }
+
+        private static readonly Dictionary<int, EmpBeamRef> _empBeams =
+            new Dictionary<int, EmpBeamRef>();
+        /// <summary>0.9.69：孤儿句柄判定阈值（逻辑帧）。3 秒没被更新 = 主人没了。</summary>
+        private const long EmpBeamStaleTicks = 180;
+        /// <summary>0.9.64：扫孤儿射线用的临时句柄集合（避免每帧 new）。</summary>
+        private readonly HashSet<int> _sweepIds = new HashSet<int>();
+        /// <summary>0.9.64：孤儿射线巡检节流（秒）。</summary>
+        private float _sweepTimer;
         private bool _shellLogged;
         private bool _giveUpLogged;
         private bool _shellErr;
@@ -185,6 +226,10 @@ namespace LogisticsHub
                 _planetId = planet.id;
             }
 
+            // 【0.9.64】收射线要的池从这里就跟上当前行星 —— 以前只有 Combat 里才赋 `_ss`，
+            // 一旦某帧没进 Combat（断电待机 / 战斗初始化失败），清理就打在旧池或空池上。
+            _ss = factory.skillSystem;
+
             if (_turretMesh == null)
             {
                 Prepare();
@@ -226,17 +271,15 @@ namespace LogisticsHub
                 rig.Age += dt;
                 live++;
 
-                // 【0.9.44】卡槽自愈：storage 与 priorityLocks 都必须到 MaxItemKinds。
-                // 读档巡检（Patch_FactoryImportRepair）已经走过一遍，这里兜住
-                // 「蓝图粘贴 / 运行期新建 / 别的路径漏掉」的情况；代价是两个 int 比较。
-                StationSlots.Ensure(sc);
-
-                // 底座钻孔：先算出「能不能工作（电网 / 地热自供电）/ 地热多强」，
-                // 采矿与护盾都依赖它；地热同时会往站点能量池里充电。
-                StationDrill.Tick(factory, sc, ed.pos, ed.rot, dt);
-                // 底部 12 个吸气钟：把脚下矿脉吸进站点仓储
-                StationMiner.Tick(factory, sc, ed.pos, dt);
-                rig.Powered = StationDrill.Powered(sc.entityId);
+                // 【0.9.48】生产类逻辑（钻孔 / 采矿 / 吸气 / 清洗检测 / 自动修复）已经
+                // 全部搬到 StationGlobal，由 GameMain.FixedUpdate 对**全星系**的站驱动 ——
+                // 玩家在 A 星系时 B 星系的站照样采矿，反之亦然。这里只留「看得见」的部分：
+                // 模型、炮塔、护盾、光柱、干扰带电弧（都需要本地的 skillSystem 与场景对象）。
+                //
+                // 唯一保留的数据读取是 rig.Powered（光柱亮不亮），它读的是 StationGlobal
+                // 刚算好的缓存 —— 带 planetId 精确查，避免两颗行星的站 entityId 相同串值。
+                StationEmp.Tick(factory, sc);
+                rig.Powered = StationDrill.Powered(sc.entityId, planet.id);
 
                 Transform root = rig.Root.transform;
                 root.SetPositionAndRotation(ed.pos, ed.rot);
@@ -364,6 +407,16 @@ namespace LogisticsHub
             }
 
             CleanupUnseen();
+
+            // 【0.9.64】孤儿射线巡检（1 s 一次，池里通常只有个位数条目，开销可忽略）：
+            // 兜住「句柄在中途丢了」的一切来路 —— 池里的元素不会自己过期，
+            // 没人 Stop 它就一直挂在最后的位置上（实机：拆了建筑，光束还在半空）。
+            _sweepTimer -= dt;
+            if (_sweepTimer <= 0f)
+            {
+                _sweepTimer = 1f;
+                SweepOrphanLasers(factory.skillSystem, _rigs.Count == 0);
+            }
 
             if (live == 0 && _rigs.Count == 0 && _warned == false)
             {
@@ -1061,6 +1114,16 @@ namespace LogisticsHub
             return _groundRange;
         }
 
+        /// <summary>
+        /// 【0.9.66】基座激光警戒圈（米，地面按地表弧长量）。
+        /// 对外公开只为一件事：电磁干扰带的半径必须与它**完全一致**，
+        /// 不允许再单独维护一份半径常量（旧版 53 m 与激光 83 m 对不上）。
+        /// </summary>
+        public static float GroundRangeMeters
+        {
+            get { return GroundRange(); }
+        }
+
         /// <summary>塔顶电浆炮（对空）警戒圈 —— 行星本地目标，不含太空。</summary>
         private static float AirRange()
         {
@@ -1401,7 +1464,7 @@ namespace LogisticsHub
                     if (shot == ShotResult.NoAmmo)
                         continue;                      // 没电：这一发没打出去，不计「连续开火」
                     if (shot == ShotResult.Failed)
-                        Fire(factory, tg.Id, tg.AstroId, dmg);
+                        Fire(factory, tg.Id, tg.AstroId, dmg, sc.entityId);
                     else
                         LogPlasmaDamage(dmg);
                     if (NoteShot(rig, t, tg, dt))
@@ -1409,7 +1472,7 @@ namespace LogisticsHub
                     continue;
                 }
 
-                // 【0.9.46】基座激光也要「上子弹」了：每发扣 C.LaserShotEnergy（15 MJ）站内电量。
+                // 【0.9.46】基座激光也要「上子弹」了：每发扣 C.LaserShotEnergy（0.9.61 起 18 MJ）站内电量。
                 // 和塔顶电浆弹是同一个电池（StationComponent.energy），电量不足这一发就不打
                 // —— 连伤害一起跳过，否则会出现「没电照样掉血」的假象。
                 // 电量恢复后清掉停火标记（和 PlasmaShot 里的写法对称）。
@@ -1436,7 +1499,7 @@ namespace LogisticsHub
                 if (sc.energy < 0)
                     sc.energy = 0;
 
-                Fire(factory, tg.Id, tg.AstroId, dmg);
+                Fire(factory, tg.Id, tg.AstroId, dmg, sc.entityId);
                 if (NoteShot(rig, t, tg, dt))
                     SweepOne(rig, t, dt);
             }
@@ -1502,8 +1565,16 @@ namespace LogisticsHub
         ///   行星入口，所以对太空舰队「没有任何效果」。caster 用
         ///   (None, id=0)：DamageObject 里 caster.id&gt;0 才会回头查建筑实体，
         ///   我们没有实体，置 0 让它跳过仇恨/统计即可（母巢经验照加）。
+        ///
+        /// <b>【0.9.63】行星本地的 caster 必须是站体实体，不能是 0</b>：
+        /// 原版 <c>DamageGroundObjectByLocalCaster</c> 打敌人的尾巴上有一段
+        /// <c>if (caster.id &gt; 0 &amp;&amp; isEnemyHostileTmp)</c> →
+        /// <c>AddGroundEnemyHatred(...)</c>，即「挨了谁的打就记住谁」。
+        /// 我们原来传 id=0，这一段整段被跳过 —— 站体把黑雾打成筛子，黑雾却**完全不知道**
+        /// 是谁在打它，于是只按「机甲朝它开枪」记仇恨，转头全扑机甲。
+        /// 原版炮塔同一处写的就是 `caster.id = entityId`（炮塔实体），这里换成本站实体。
         /// </summary>
-        private void Fire(PlanetFactory factory, int enemyId, int astroId, int dmg)
+        private void Fire(PlanetFactory factory, int enemyId, int astroId, int dmg, int casterEntityId)
         {
             try
             {
@@ -1530,8 +1601,14 @@ namespace LogisticsHub
                 targetL.id = enemyId;
 
                 SkillTargetLocal casterL = new SkillTargetLocal();
-                casterL.type = ETargetType.Entity;
-                casterL.id = 0;
+                casterL.type = ETargetType.None;          // 0 = ETargetType.Entity（同一值）
+                // 站体实体：原版据此把「谁打的我」记进黑雾单位的仇恨表（AddGroundEnemyHatred），
+                // 黑雾才会反过来打这座站，而不是无视它去追机甲。
+                // 边界必须自己查：原版这段直接 `entityPool[caster.id]`，越界就是崩。
+                casterL.id = (casterEntityId > 0 && factory.entityPool != null &&
+                              casterEntityId < factory.entityPool.Length &&
+                              factory.entityPool[casterEntityId].id == casterEntityId)
+                    ? casterEntityId : 0;
 
                 factory.skillSystem.DamageGroundObjectByLocalCaster(factory, dmg, 1, ref targetL, ref casterL);
             }
@@ -1558,7 +1635,7 @@ namespace LogisticsHub
 
             bool on = StationDrill.Powered(sc.entityId);
             bool grid = StationDrill.GridOn(sc.entityId);
-            float geoMw = StationDrill.GeoPowerMw(sc.entityId);
+            float geoMw = StationDrill.GeoPowerMw(sc.entityId, factory.planet != null ? factory.planet.id : -1);
             float gridMw = grid ? StationDrill.GridDrawMw(factory, sc) : 0f;
             // 【0.9.30】第 10 格核电也是「送到塔顶的电」的一部分 —— 不写进来，
             // 玩家会以为核电白烧了（面板和这里必须是同一份账）。
@@ -1626,8 +1703,10 @@ namespace LogisticsHub
             if (Mathf.Abs(m - _plasmaMul) < 0.001f)
                 return;
             _plasmaMul = m;
-            Plugin.Log.LogInfo("电浆炮: 能量武器 ×" + m.ToString("0.00") +
-                               " → 塔顶单发 " + dmg + " 伤害（与激光塔同吃原版「能量武器伤害」升级，每级 +10%）");
+            Plugin.Log.LogInfo("电浆炮: 能量武器 科技 Lv" + MiningTech.EnergyTechLevel +
+                               " ×" + m.ToString("0.00") +
+                               " → 塔顶单发 " + dmg + " 伤害（与激光塔同吃原版「能量武器伤害」升级，" +
+                               "每级 +" + (MiningTech.EnergyTechStep * 100f).ToString("0.#") + "%）");
         }
 
         /// <summary>塔顶电浆炮一次开火的结果。</summary>
@@ -1830,6 +1909,8 @@ namespace LogisticsHub
             DataPoolRenderer<LocalLaserContinuous> pool = ss.turretLaserContinuous;
             if (pool == null || pool.buffer == null)
                 return;
+            // 【0.9.64】把池记在 rig 上：拆站时不靠 `_ss`，直接收这一个池。
+            rig.Pool = pool;
 
             // 【0.9.25】三根炮管各自的管口（C.TurretMuzzles，模型原始单位）：
             // 中管最高、左右两管略低且外撇 —— 三条射线在远处汇聚到同一个目标点，
@@ -1844,9 +1925,14 @@ namespace LogisticsHub
             // 句柄有效性只在锁外粗判一次（id 落在池内 + 槽位没被别人回收）。
             // 注意：这里 **不能** 在持锁时再 pool.Add —— 同一个 LockScopeHandle
             // 上再进一次 upgradeable-read 会和手里的 read 锁打架。
-            if (id <= 0 || id >= pool.cursor || pool.buffer[id].id != id)
+            //
+            // 【0.9.64】边界用 `buffer.Length` 而不是 `cursor`：`DataPoolRenderer.Remove`
+            // 在池被清空时会把 `cursor` 重置成 1，而槽位里的元素这一刻仍然活着。
+            // 拿 cursor 当边界会把「还活着的射线」判成「已经没了」—— 句柄被清 0、射线
+            // 从此没人更新也没人回收，正是「拆了建筑光束还挂在半空」的来路之一。
+            if (id <= 0 || id >= pool.buffer.Length || pool.buffer[id].id != id)
             {
-                LaserStopId(id);
+                StopLaser(pool, id, ss);
                 rig.LaserId[idx] = 0;
                 id = LaserAdd(pool, factory, from, world);
                 rig.LaserId[idx] = id;
@@ -1910,6 +1996,98 @@ namespace LogisticsHub
             }
         }
 
+        // ---------------------------------------------------------------- 干扰带电弧
+        // 干扰带的「电弧」直接复用原版连续激光池：从外壳表面射向目标，外观/流光/命中火花
+        // 全由原版驱动（与基座激光同一套材质），不需要自己拼特效。
+        // 与炮塔射线的唯一区别是它们不在 Rig.LaserId 里，所以句柄单独记在 _empBeams。
+
+        /// <summary>【0.9.66】挂一条干扰带电弧，返回句柄（0 = 失败）。</summary>
+        internal static int EmpBeamAdd(PlanetFactory factory, Vector3 from, Vector3 to)
+        {
+            SkillSystem ss = factory != null ? factory.skillSystem : null;
+            if (ss == null)
+                return 0;
+            DataPoolRenderer<LocalLaserContinuous> pool = ss.turretLaserContinuous;
+            if (pool == null || pool.buffer == null)
+                return 0;
+            int id = LaserAdd(pool, factory, from, to);
+            if (id > 0)
+            {
+                EmpBeamRef r = new EmpBeamRef();
+                r.Pool = pool;
+                r.Ss = ss;                       // 【0.9.69】收尾时要拿它释放命中粒子
+                r.Tick = GameMain.gameTick;
+                _empBeams[id] = r;
+            }
+            return id;
+        }
+
+        /// <summary>【0.9.66】把现有电弧的端点挪到目标上；句柄失效返回 false（调用方重挂）。</summary>
+        internal static bool EmpBeamUpdate(int id, Vector3 from, Vector3 to)
+        {
+            EmpBeamRef r;
+            if (id <= 0 || !_empBeams.TryGetValue(id, out r))
+                return false;
+            DataPoolRenderer<LocalLaserContinuous> pool = r.Pool;
+            if (pool == null || pool.buffer == null || id >= pool.buffer.Length ||
+                pool.buffer[id].id != id)
+            {
+                _empBeams.Remove(id);
+                return false;
+            }
+            try
+            {
+                using (pool.GetScopeLock())
+                {
+                    ref LocalLaserContinuous l = ref pool.buffer[id];
+                    if (l.id != id)
+                    {
+                        _empBeams.Remove(id);
+                        return false;
+                    }
+                    l.beginPos = from;
+                    l.endPos = to;
+                    l.finalPos = to;
+                }
+                r.Tick = GameMain.gameTick;      // 【0.9.69】续命：证明主人还活着
+                _empBeams[id] = r;
+                return true;
+            }
+            catch (Exception e)
+            {
+                _empBeams.Remove(id);
+                Plugin.Log.LogError("干扰带电弧更新失败（下帧重挂）: " + e);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 【0.9.66】收掉一条干扰带电弧。
+        /// 【0.9.69】必须把记下来的 SkillSystem 交给 <c>Stop</c>：
+        /// 它内部要 `skillSystem.hitEffects[hitIndex].buffer[hitId].duration = time + 10`
+        /// 来结束那条 <c>duration = -1</c> 的命中粒子。传 null 的话这里一炸，
+        /// 粒子就永远留在世界里 —— 玩家看到的就是「电完一片，蓝色星芒不消失」。
+        /// </summary>
+        internal static void EmpBeamStop(int id)
+        {
+            EmpBeamRef r;
+            if (id <= 0 || !_empBeams.TryGetValue(id, out r))
+                return;
+            _empBeams.Remove(id);
+            StopLaserCore(r.Pool, id, r.Ss);
+        }
+
+        /// <summary>【0.9.66】收掉所有干扰带电弧（换星球 / 清空站体时）。</summary>
+        internal static void EmpBeamStopAll()
+        {
+            if (_empBeams.Count == 0)
+                return;
+            List<int> ids = new List<int>(_empBeams.Keys);
+            for (int i = 0; i < ids.Count; i++)
+                EmpBeamStop(ids[i]);
+            _empBeams.Clear();
+        }
+
         /// <summary>
         /// 收掉某座炮塔的射线（0.9.25 起一座塔有三条，一起收）。<c>Stop</c> 只是把 fade 置 -1，
         /// 池自己会在下一帧按 fade 归零回收 —— 千万别手动 Remove，
@@ -1919,6 +2097,7 @@ namespace LogisticsHub
         {
             if (rig == null || rig.LaserId == null || t < 0)
                 return;
+            DataPoolRenderer<LocalLaserContinuous> pool = RigPool(rig);
             int m = C.TurretMuzzles.Length;
             for (int b = 0; b < m; b++)
             {
@@ -1927,25 +2106,165 @@ namespace LogisticsHub
                     continue;
                 int id = rig.LaserId[idx];
                 rig.LaserId[idx] = 0;
-                LaserStopId(id);
+                if (pool != null)
+                    StopLaser(pool, id, _ss);
             }
         }
 
-        /// <summary>按句柄收掉一条射线（站被拆 / 换星球时用，没有 rig 可查）。</summary>
-        private void LaserStopId(int id)
+        /// <summary>rig 建射线时用的那个池；取不到才退回当前行星的 SkillSystem。</summary>
+        private DataPoolRenderer<LocalLaserContinuous> RigPool(Rig rig)
         {
+            if (rig != null && rig.Pool != null)
+                return rig.Pool;
             SkillSystem ss = _ss;
-            if (id <= 0 || ss == null)
+            return ss != null ? ss.turretLaserContinuous : null;
+        }
+
+        /// <summary>
+        /// 按句柄收掉一条射线。
+        ///
+        /// 【0.9.64】两处硬化：
+        /// · 边界用 `buffer.Length`，不用 `cursor` —— `Remove` 在池清空时会把 cursor
+        ///   重置成 1，用 cursor 当边界会直接跳过一条**还活着**的射线；
+        /// · `Stop()` 之后**无条件**把 `fade` 写成 -1。原版 `Stop` 会顺手去关命中火花
+        ///   （`hitEffects[hitIndex].buffer[hitId]`），那条链一旦抛异常，fade 虽已置 -1
+        ///   但异常会顺着清理链路往上冒，把后面的射线和 rig 回收一起中断掉。
+        /// </summary>
+        private void StopLaser(DataPoolRenderer<LocalLaserContinuous> pool, int id, SkillSystem ss)
+        {
+            StopLaserCore(pool, id, ss != null ? ss : _ss);
+        }
+
+        /// <summary>
+        /// 【0.9.69】收射线的唯一实现（实例/静态两路共用）。
+        /// <paramref name="ss"/> 必须尽量给到：<c>Stop</c> 内部靠它结束命中粒子
+        /// （`hitEffects[hitIndex].buffer[hitId].duration = time + 10`），
+        /// 那条粒子的 `duration` 是 **-1（永不过期）**，拿不到 ss 就等于在世界里钉了一个亮点。
+        /// </summary>
+        private static void StopLaserCore(DataPoolRenderer<LocalLaserContinuous> pool,
+                                          int id, SkillSystem ss)
+        {
+            if (pool == null || pool.buffer == null || id <= 0 || id >= pool.buffer.Length)
+                return;
+            try
+            {
+                using (pool.GetScopeLock())
+                {
+                    ref LocalLaserContinuous l = ref pool.buffer[id];
+                    if (l.id != id)
+                        return;                          // 槽位已经被别人拿走，不是我们那条
+                    try
+                    {
+                        l.Stop(ss);
+                    }
+                    catch (Exception e)
+                    {
+                        if (!_laserStopErr)
+                        {
+                            _laserStopErr = true;
+                            Plugin.Log.LogError("激光射线收尾失败（命中粒子可能残留）: " + e);
+                        }
+                    }
+                    l.fade = -1f;                        // 池下一逻辑帧按 fade 归零回收
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_laserStopErr)
+                {
+                    _laserStopErr = true;
+                    Plugin.Log.LogError("激光射线清理失败: " + e);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 【0.9.64】扫掉池里「我们创建、但已经没有任何 rig 引用」的射线。
+        ///
+        /// `LocalLaserContinuous` 的生命周期归**原版池**：元素一旦挂进去，只有
+        /// `Stop()`（fade → -1）才会在 6 个逻辑帧后被回收。站体被拆时我们虽然按
+        /// `Rig.LaserId` 逐条 Stop，但只要有任何一个句柄在中途被写成 0（池容量重排、
+        /// 槽位回收后重编号、某次清理被异常打断…），那条射线就彻底没有主人：
+        /// 没人再更新它的起点/终点，`fade` 又一直是 1 —— 实机表现就是
+        /// 「建筑拆了，光束还挂在半空」。
+        ///
+        /// 这里不再依赖句柄，而是按**签名**认领：我们的射线一律
+        /// `damage = 0 / target.id = 0 / caster.id = 0 / damageScale = 1`，
+        /// 原版炮塔射出的射线永远带着真实伤害与真实目标 id，不会误伤。
+        /// </summary>
+        private void SweepOrphanLasers(SkillSystem ss, bool allRigsGone)
+        {
+            if (ss == null)
                 return;
             DataPoolRenderer<LocalLaserContinuous> pool = ss.turretLaserContinuous;
-            if (pool == null || pool.buffer == null || id >= pool.cursor)
+            if (pool == null || pool.buffer == null)
                 return;
-            using (pool.GetScopeLock())
+
+            int n = Mathf.Min(pool.cursor, pool.buffer.Length);
+            if (n <= 1)
+                return;
+
+            _sweepIds.Clear();
+            if (!allRigsGone)
             {
-                ref LocalLaserContinuous l = ref pool.buffer[id];
-                if (l.id == id)
-                    l.Stop(ss);
+                foreach (var kv in _rigs)
+                {
+                    int[] a = kv.Value.LaserId;
+                    if (a == null)
+                        continue;
+                    for (int i = 0; i < a.Length; i++)
+                        if (a[i] > 0)
+                            _sweepIds.Add(a[i]);
+                }
             }
+
+            int stopped = 0;
+            try
+            {
+                using (pool.GetScopeLock())
+                {
+                    for (int i = 1; i < n; i++)
+                    {
+                        ref LocalLaserContinuous l = ref pool.buffer[i];
+                        if (l.id != i)
+                            continue;
+                        if (!allRigsGone && _sweepIds.Contains(i))
+                            continue;                    // 还有 rig 拿着，不动
+                        EmpBeamRef own;
+                        if (_empBeams.TryGetValue(i, out own))
+                        {
+                            // 【0.9.69】有人认领不等于还活着：主人（StationEmp）如果因为站体被拆 /
+                            // entityId 错位而停止更新，句柄会一直把它挡住、永远扫不到 —— 实机就是
+                            // 「一条电弧冻在半空」。超过 3 秒没更新就撤销认领，下面按签名收掉。
+                            if (GameMain.gameTick - own.Tick <= EmpBeamStaleTicks)
+                                continue;
+                            _empBeams.Remove(i);
+                        }
+                        if (l.fade < 0f)
+                            continue;                    // 已经在淡出，别重复计数
+                        if (l.damage != 0 || l.target.id != 0 || l.caster.id != 0 ||
+                            l.damageScale != 1f || l.mask != ETargetTypeMask.Enemy ||
+                            l.hitIndex != 4)
+                            continue;                    // 不是我们挂的（原版炮塔射线）
+                        try { l.Stop(ss); }
+                        catch (Exception e) { if (!_laserStopErr) { _laserStopErr = true; Plugin.Log.LogError("激光射线收尾失败（仍会强制淡出）: " + e); } }
+                        l.fade = -1f;
+                        stopped++;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_laserStopErr)
+                {
+                    _laserStopErr = true;
+                    Plugin.Log.LogError("激光射线清理失败: " + e);
+                }
+            }
+
+            if (stopped > 0)
+                Plugin.Log.LogInfo("激光特效清理: 收掉 " + stopped +
+                                   " 条无主射线（站体已拆，原版池不会自己回收）");
         }
 
 
@@ -1972,8 +2291,15 @@ namespace LogisticsHub
                     Destroy(r.Root);
                 StationMiner.Forget(dead[i]);
                 StationDrill.Forget(dead[i]);
+                StationGas.Forget(dead[i]);
+                StationRepair.Forget(dead[i]);
+                StationEmp.Forget(dead[i]);
                 _rigs.Remove(dead[i]);
             }
+
+            // 【0.9.64】兜底：句柄可能已经丢了（见 SweepOrphanLasers 的说明），
+            // 拆完 rig 再按签名把池里无主的射线扫一遍，一次都不留。
+            SweepOrphanLasers(_ss, _rigs.Count == 0);
         }
 
         private void ClearAll()
@@ -1985,14 +2311,33 @@ namespace LogisticsHub
                     Destroy(kv.Value.Root);
             }
             _rigs.Clear();
+            // 干扰带电弧不属于任何 rig，必须单独收（否则换星球后它们会挂在半空）。
+            EmpBeamStopAll();
+            // 【0.9.64】rig 全没了 → 池里剩下的我们那几条一律是无主的，扫干净。
+            SweepOrphanLasers(_ss, true);
         }
 
+        /// <summary>
+        /// 收掉一个 rig 名下**所有**射线。
+        ///
+        /// 【0.9.64】改成直接按下标走数组：以前是 `for (t = 0; t &lt; LaserId.Length; t++)`
+        /// 再调 `LaserStop(rig, t)`，而 `LaserStop` 内部又按 `idx = t * 3 + b` 反算 ——
+        /// 等于对同一批下标做了两遍乘法，t 只要越过前 1/3 就全部越界跳过。
+        /// 当时刚好因为「越界的 t 也会覆盖到 0..Length-1」而侥幸没漏，但这种写法
+        /// 一旦炮塔数或炮管数变化就会静默漏收（正是「光束不消失」的温床）。
+        /// </summary>
         private void LaserStopAll(Rig rig)
         {
             if (rig == null || rig.LaserId == null)
                 return;
-            for (int t = 0; t < rig.LaserId.Length; t++)
-                LaserStop(rig, t);
+            DataPoolRenderer<LocalLaserContinuous> pool = RigPool(rig);
+            for (int i = 0; i < rig.LaserId.Length; i++)
+            {
+                int id = rig.LaserId[i];
+                rig.LaserId[i] = 0;
+                if (pool != null)
+                    StopLaser(pool, id, _ss);
+            }
         }
 
         private void OnDestroy()

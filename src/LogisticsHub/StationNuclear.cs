@@ -63,19 +63,19 @@ namespace LogisticsHub
         private const int FullAccumulatorItemId = 2205;
 
         /// <summary>每帧灌进电池的余数（J），避免小 dt 被取整吃掉。</summary>
-        private static readonly Dictionary<int, double> _acc = new Dictionary<int, double>();
+        private static readonly Dictionary<long, double> _acc = new Dictionary<long, double>();
         /// <summary>已经烧了多久（s）：到 RodSeconds 就扣一根棒。</summary>
-        private static readonly Dictionary<int, double> _burn = new Dictionary<int, double>();
+        private static readonly Dictionary<long, double> _burn = new Dictionary<long, double>();
         /// <summary>当前输出功率（MW）：0 = 没烧（没燃料 / 电池满 / 槽被占）。</summary>
-        private static readonly Dictionary<int, float> _out = new Dictionary<int, float>();
+        private static readonly Dictionary<long, float> _out = new Dictionary<long, float>();
         /// <summary>第 10 格被别的货物占着、暂时没法接管的站（只警告一次）。</summary>
-        private static readonly HashSet<int> _blocked = new HashSet<int>();
+        private static readonly HashSet<long> _blocked = new HashSet<long>();
         /// <summary>已经打过「燃料格已就绪」日志的站（每站一次，不再是全局一次）。</summary>
-        private static readonly HashSet<int> _slotLogged = new HashSet<int>();
+        private static readonly HashSet<long> _slotLogged = new HashSet<long>();
         /// <summary>上一帧第 10 格里的物品 id —— 用来识别「玩家刚把格子取回清空」。</summary>
-        private static readonly Dictionary<int, int> _lastItem = new Dictionary<int, int>();
+        private static readonly Dictionary<long, int> _lastItem = new Dictionary<long, int>();
         /// <summary>格子被清空的时刻：这段时间内不抢着铺默认棒，留给玩家换种类。</summary>
-        private static readonly Dictionary<int, float> _grace = new Dictionary<int, float>();
+        private static readonly Dictionary<long, float> _grace = new Dictionary<long, float>();
         /// <summary>清空后留多久（s）不自动铺默认燃料棒。</summary>
         private const float EmptyGraceSec = 12f;
 
@@ -317,7 +317,7 @@ namespace LogisticsHub
         ///   ② 空格 → 铺成「默认燃料棒 + 需求」，让物流自动补货；
         ///   ③ 格里是别的货 → **不抢、不清空玩家库存**，只警告一次，等玩家自己清空。
         /// </summary>
-        internal static bool EnsureSlot(StationComponent sc)
+        internal static bool EnsureSlot(StationComponent sc, long key)
         {
             if (sc == null || sc.storage == null)
                 return false;
@@ -337,10 +337,10 @@ namespace LogisticsHub
             // 玩家可以点「选择物品」换成反物质棒 / 奇异湮灭棒，或者直接手拿另一种棒点格子
             // （后者走 Patch_FuelSlotAnyRod，不依赖这个窗口）。
             int last;
-            _lastItem.TryGetValue(sc.entityId, out last);
+            _lastItem.TryGetValue(key, out last);
             if (last != 0 && s.itemId == 0)
-                _grace[sc.entityId] = Time.realtimeSinceStartup;
-            _lastItem[sc.entityId] = s.itemId;
+                _grace[key] = Time.realtimeSinceStartup;
+            _lastItem[key] = s.itemId;
 
             // ① 已经是燃料棒（任意一种）：原样留着，只把容量/供需补正。
             //    这样玩家手动放进去的反物质棒、奇异棒也能直接烧，不用先清空再等无人机送氘棒。
@@ -369,8 +369,8 @@ namespace LogisticsHub
                     lock (sc.storage)
                         sc.storage[slot] = s;
                 }
-                _blocked.Remove(sc.entityId);
-                if (_slotLogged.Add(sc.id))
+                _blocked.Remove(key);
+                if (_slotLogged.Add(key))
                 {
                     Plugin.Log.LogInfo("核电燃料格: 站 id=" + sc.id + " 第 " + (slot + 1) + " 格 = " +
                                        NameOf(s.itemId) + "（" + (HeatOf(s.itemId) / 1_000_000.0).ToString("0.#") +
@@ -383,7 +383,7 @@ namespace LogisticsHub
             // ③ 格里还有别的东西：不抢，也不清空玩家库存，等玩家自己清空。
             if (s.itemId != 0 && s.count > 0)
             {
-                if (_blocked.Add(sc.entityId))
+                if (_blocked.Add(key))
                 {
                     ItemProto op = LDB.items.Select(s.itemId);
                     Plugin.Log.LogWarning("核电: 站 id=" + sc.id + " 第 " + (slot + 1) +
@@ -396,7 +396,7 @@ namespace LogisticsHub
             }
 
             float emptiedAt;
-            if (_grace.TryGetValue(sc.entityId, out emptiedAt) &&
+            if (_grace.TryGetValue(key, out emptiedAt) &&
                 Time.realtimeSinceStartup - emptiedAt < EmptyGraceSec)
                 return false;                       // 玩家换棒的窗口还没过
 
@@ -407,8 +407,8 @@ namespace LogisticsHub
             lock (sc.storage)
                 sc.storage[slot] = store;
 
-            _blocked.Remove(sc.entityId);
-            if (_slotLogged.Add(sc.id))
+            _blocked.Remove(key);
+            if (_slotLogged.Add(key))
             {
                 Plugin.Log.LogInfo("核电燃料格: 站 id=" + sc.id + " 第 " + (slot + 1) +
                                    " 格 → " + NameOf(item) + "（需求 " + C.FuelSlotMax + " 根，" +
@@ -432,10 +432,10 @@ namespace LogisticsHub
             if (sc == null || sc.storage == null || dt <= 0f)
                 return;
 
-            int key = sc.entityId;
+            long key = StationKey.Of(factory, sc.entityId);
             // 输出功率跟「矿物利用」等级走，先把等级刷到最新（内部 2 s 节流，代价可忽略）。
             MiningTech.Refresh(Time.unscaledTime);
-            if (!EnsureSlot(sc))
+            if (!EnsureSlot(sc, key))
             {
                 _out[key] = 0f;
                 return;
@@ -507,14 +507,42 @@ namespace LogisticsHub
 
         internal static void Forget(int entityId)
         {
-            _acc.Remove(entityId);
-            _burn.Remove(entityId);
-            _out.Remove(entityId);
-            _blocked.Remove(entityId);
-            _slotLogged.Remove(entityId);
-            _lastItem.Remove(entityId);
-            _grace.Remove(entityId);
+            Prune(_acc, entityId);
+            Prune(_burn, entityId);
+            Prune(_out, entityId);
+            Prune(_blocked, entityId);
+            Prune(_slotLogged, entityId);
+            Prune(_lastItem, entityId);
+            Prune(_grace, entityId);
         }
+
+        private static void Prune<T>(Dictionary<long, T> d, int entityId)
+        {
+            if (d.Count == 0)
+                return;
+            _tmpKeys.Clear();
+            foreach (long k in d.Keys)
+                if (StationKey.Entity(k) == entityId)
+                    _tmpKeys.Add(k);
+            for (int i = 0; i < _tmpKeys.Count; i++)
+                d.Remove(_tmpKeys[i]);
+            _tmpKeys.Clear();
+        }
+
+        private static void Prune(HashSet<long> set, int entityId)
+        {
+            if (set.Count == 0)
+                return;
+            _tmpKeys.Clear();
+            foreach (long k in set)
+                if (StationKey.Entity(k) == entityId)
+                    _tmpKeys.Add(k);
+            for (int i = 0; i < _tmpKeys.Count; i++)
+                set.Remove(_tmpKeys[i]);
+            _tmpKeys.Clear();
+        }
+
+        private static readonly List<long> _tmpKeys = new List<long>(4);
 
         /// <summary>换星球（工厂重建）时清空全部运行时缓存。</summary>
         internal static void Clear()
@@ -546,8 +574,10 @@ namespace LogisticsHub
         {
             if (sc == null)
                 return 0f;
-            float v;
-            return _out.TryGetValue(sc.entityId, out v) ? v : 0f;
+            foreach (KeyValuePair<long, float> kv in _out)
+                if (StationKey.Entity(kv.Key) == sc.entityId)
+                    return kv.Value;
+            return 0f;
         }
 
         /// <summary>第 10 格里的棒数量（不是棒就是 0）。</summary>

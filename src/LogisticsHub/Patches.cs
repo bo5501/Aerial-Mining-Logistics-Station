@@ -1520,4 +1520,251 @@ namespace LogisticsHub
         }
     }
 
+    /// <summary>
+    /// 【0.9.62】地爆天星的推进挂点。
+    ///
+    /// 之前推进写在 <see cref="StationTurrets"/> 的 Update 里，而那个 Update 只遍历
+    /// <c>GameMain.localPlanet</c> 的站 —— 玩家一进太空或飞去别的星球，清洗就地冻结，
+    /// <c>StationPurge._running</c> 却一直是 true，之后耐久再低也不会触发（还没有日志）。
+    ///
+    /// 这里改成跟着 <c>GameMain.FixedUpdate</c>（逻辑帧）走：暂停不推进、倍速自然加速。
+    /// </summary>
+    [HarmonyPatch(typeof(GameMain), "FixedUpdate")]
+    internal static class Patch_PurgeTick
+    {
+        private static void Postfix()
+        {
+            if (!StationPurge.Running)
+                return;
+            try { StationPurge.TickGlobal(); }
+            catch (Exception e) { Plugin.Log.LogError("地爆天星: 推进异常: " + e); }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.48】全星系站体逻辑驱动：采矿 / 吸气 / 地热 / 核电 / 自动修复 / 清洗检测。
+    ///
+    /// 0.9.47 及以前这些全在 <c>StationTurrets.Update</c> 里，而那个 MonoBehaviour 只跑
+    /// <c>GameMain.localPlanet</c> —— 玩家飞去别的星系，A 星系的站就整条停摆（不采矿、
+    /// 不发电、不修）。挂到 <c>GameMain.FixedUpdate</c> 后对
+    /// <c>GameMain.data.factories</c> 全量遍历，未加载行星的数据逻辑照样推进
+    /// （DSP 的 <c>GameLogic</c> 本来就是这样驱动所有工厂的）。
+    ///
+    /// 视觉（模型 / 炮塔 / 电弧 / 光柱）仍然只在本地行星，见 <see cref="StationTurrets"/>。
+    /// </summary>
+    [HarmonyPatch(typeof(GameMain), "FixedUpdate")]
+    internal static class Patch_GlobalStationTick
+    {
+        private static void Postfix()
+        {
+            try { StationGlobal.Tick(); }
+            catch (Exception e) { Plugin.Log.LogError("全星系站体: 驱动异常: " + e); }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.62】地爆天星「最后一搏」：站体被一击打爆时，在建筑被移除前拦一下。
+    ///
+    /// 自动触发看的是「耐久 ≤ 40%」，但一轮集火能把站从 60% 直接打到 0，
+    /// 中间那一档根本来不及采样。原版建筑死亡统一走
+    /// <c>PlanetFactory.KillEntityFinally</c>（玩家手动拆除走 <c>RemoveEntityWithComponents</c>，
+    /// 不会经过这里），所以在这里拦不影响正常拆站。
+    ///
+    /// 代价不够时 <see cref="StationPurge.LastStand"/> 返回 false，Prefix 放行，站体照常损毁。
+    ///
+    /// 【0.9.65】原来这里写的是 `if (Running) return true;`（正在清洗就按原版处理），
+    /// 结果是「清洗一开，站体反而失去了免死资格」—— 实测清洗跑到 14% 站体被拆，
+    /// 15 GJ 白扣、本轮直接作废。现在改成清洗期间同样保护
+    /// （<see cref="StationPurge.HoldDuringPurge"/>），因为炮弹链路在命中时要读站体坐标。
+    /// </summary>
+    [HarmonyPatch(typeof(PlanetFactory), "KillEntityFinally")]
+    internal static class Patch_PurgeLastStand
+    {
+        private static bool Prefix(PlanetFactory __instance, int objId, ref CombatStat combatStat)
+        {
+            try
+            {
+                if (StationPurge.Running)
+                    return !StationPurge.HoldDuringPurge(__instance, objId, ref combatStat);
+                return !StationPurge.LastStand(__instance, objId, ref combatStat);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogError("地爆天星: 最后一搏异常（放行拆除）: " + e);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.48】总控面板（<c>UIControlPanelWindow</c> → 星际物流）里，本站的自动采矿产物看不见。
+    ///
+    /// <para>
+    /// 原版条目固定只显示 <c>storage[0..4]</c> 这 5 格（<c>UpdateItems</c> 里写死的
+    /// <c>storage[0].itemId &gt; 0</c> / <c>storage[1]</c> …）。而本站的
+    /// <b>左列 [0,10) 是玩家手动配货</b>、<b>右列 [10,20) 才是自动采矿/吸气的产物</b>
+    /// —— 于是「矿采出来了、仓储里一堆」，总控面板上那 5 格全是空的，看起来就是
+    /// 「本站的自动采矿数据不显示」。
+    /// </para>
+    ///
+    /// <para>
+    /// 修法：只对本站接管 <c>UpdateItems</c>，把 5 个格子改成「按顺序取前 5 个<b>有货</b>的格」。
+    /// 左列的货优先（玩家配的），右列自动矿排后面 —— 也就是说只要有产出，
+    /// 总控面板上就一定能看到矿石图标与数量。原版站（storage 不足 20 格）完全走原逻辑。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(UIControlPanelStationEntry), "UpdateItems")]
+    internal static class Patch_ControlPanelShowAutoSlots
+    {
+        private static bool Prefix(UIControlPanelStationEntry __instance)
+        {
+            try
+            {
+                StationComponent sc = __instance.station;
+                if (sc == null || sc.storage == null || sc.storage.Length < C.MaxItemKinds)
+                    return true;                        // 不是本站 → 原版逻辑
+
+                if (!__instance.isTargetDataValid)
+                    return true;                        // 目标失效：让原版自己处理
+
+                UIControlPanelStorageItem[] items =
+                {
+                    __instance.storageItem0, __instance.storageItem1,
+                    __instance.storageItem2, __instance.storageItem3,
+                    __instance.storageItem4
+                };
+
+                StationStore[] storage = sc.storage;
+                int used = 0;
+                for (int i = 0; i < storage.Length && used < items.Length; i++)
+                {
+                    if (storage[i].itemId <= 0)
+                        continue;                       // 空格跳过（左列通常前几格就有货）
+                    UIControlPanelStorageItem it = items[used];
+                    if (it == null)
+                    {
+                        used++;
+                        continue;
+                    }
+                    it.index = i;
+                    it.SetVisible(true);
+                    it._Update();
+                    used++;
+                }
+                for (; used < items.Length; used++)
+                    if (items[used] != null)
+                        items[used].SetVisible(false);
+                return false;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("总控面板: 显示本站自动矿异常（回退原版显示）: " + e.Message);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.49】总控面板右侧详情：让本站（20 格）显示「有货的格子」，而不是 6 行「空栏位」。
+    /// <para>
+    /// 原版 <c>UIControlPanelStationInspector</c> 固定只建 <b>6</b> 行
+    /// （<c>storageUIs = new UIControlPanelStationStorage[6]</c>），
+    /// <c>OnStationIdChange</c> 里按 <c>storageUIs[i].SetData(factory, station, i)</c> 从第 0 格往后填。
+    /// 原版站只有 5 格（+ 翘曲器），所以刚好铺满。
+    /// </para>
+    /// <para>
+    /// 本站是 20 格：左列 <c>[0,10)</c> 玩家手动配货、右列 <c>[10,20)</c> 自动矿产。
+    /// 玩家不手动配货时，前 6 格全空 → 面板右半屏 6 行全是「空栏位」，
+    /// 看起来就是「自动采矿数据完全没显示」。
+    /// </para>
+    /// <para>
+    /// 这里在 Postfix 里把原版 6 行当成<b>滑动窗口</b>：一次给 6 个有货格子，滚轮按行移动窗口
+    /// （见 <see cref="StationPanelRows"/>）。行内数量条 / 方向 / 最大量滑块都读
+    /// <c>storage[索引]</c>，索引给的是真实下标，所以交互仍然作用在正确的格子上，不会串格。
+    /// </para>
+    /// <para>
+    /// 另：原版按 <c>storage.Length</c>（本站 20）把下方读数区推到面板外，
+    /// 这里一并按 6 行重算，无人机 / 运输机 / 电力条才回得来。
+    /// </para>
+    /// <para>
+    /// 原版站（<c>storage.Length &lt; 20</c>）与矿脉收集器一律不动。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(UIControlPanelStationInspector), "OnStationIdChange")]
+    internal static class Patch_ControlPanelInspectorShowAutoSlots
+    {
+        /// <summary>
+        /// 原版把行数组存成 private 字段，这里用反射读（不用 <c>___storageUIs</c> 注入：
+        /// 万一字段名对不上，Harmony 会在打补丁阶段就报错，整条补丁直接失效；
+        /// 反射读失败只是这里 return，面板退回原版显示，代价小得多）。
+        /// </summary>
+        private static readonly System.Reflection.FieldInfo FStorageUIs =
+            typeof(UIControlPanelStationInspector).GetField(
+                "storageUIs",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        private static void Postfix(UIControlPanelStationInspector __instance)
+        {
+            try
+            {
+                if (FStorageUIs == null)
+                    return;
+                UIControlPanelStationStorage[] uis =
+                    FStorageUIs.GetValue(__instance) as UIControlPanelStationStorage[];
+                if (uis == null || uis.Length == 0)
+                    return;
+
+                PlanetFactory factory = __instance.factory;
+                PlanetTransport transport = __instance.transport;
+                if (factory == null || transport == null)
+                    return;
+
+                int id = __instance.stationId;
+                if (id <= 0 || id >= transport.stationPool.Length)
+                    return;
+
+                StationComponent sc = transport.stationPool[id];
+                if (sc == null || sc.id != id || sc.storage == null ||
+                    sc.storage.Length < C.MaxItemKinds)
+                    return;                             // 原版站 / 矿脉收集器 → 原逻辑
+
+                // 【0.9.51】不扩行、不做遮罩：把原版 6 行当成「20 格上的滑动窗口」，
+                // 滚轮移动窗口（详见 StationPanelScroll.cs）。行仍在原位原父节点，
+                // 行内弹层 / 滑块不会被裁剪。
+                if (Plugin.PanelExpandRows)
+                {
+                    StationPanelRows.Bind(__instance, factory, sc, uis);
+                    return;
+                }
+
+                // 配置里关掉 = 退回 0.9.49 的行为：只填前 N 个有货格子。
+                StationPanelRows.FillFirst(__instance, factory, sc, uis);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("总控面板: 详情显示本站自动矿异常（回退原版显示）: " + e.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.52】滚轮驱动的保底通道：<c>UIControlPanelStationInspector._OnUpdate</c> 每帧必跑
+    /// （面板激活时由 <c>ManualBehaviour._Update</c> 调用），而挂在它 GameObject 上的
+    /// <c>StationRowsWheel</c> 组件在某些情况下不一定跑（组件被禁用 / 添加失败）。
+    /// 两条路都调 <see cref="StationPanelRows.Step"/>，内部按 <c>Time.frameCount</c> 去重，
+    /// 所以一帧只会处理一次滚轮。
+    /// </summary>
+    [HarmonyPatch(typeof(UIControlPanelStationInspector), "_OnUpdate")]
+    internal static class Patch_ControlPanelInspectorStep
+    {
+        private static void Postfix()
+        {
+            try { StationPanelRows.Step(); }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("总控面板: 物料列表滚动失败 — " + e.Message);
+            }
+        }
+    }
+
 }

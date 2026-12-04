@@ -47,9 +47,15 @@ namespace LogisticsHub
         private const float Pad = 12f;
         private const float KeyW = 46f;          // 标签列宽（供电/科技… 两个汉字 = 32 px）
         private const float ValX = Pad + KeyW;   // 读数列左边缘
-        private const float RowPitch = 28.5f;    // 资源表行距：10 行 = 285 px
-        private const int MaxRows = 10;
-        private const float ListTop = 247f;      // 资源表首行
+        private const float RowPitch = 26.5f;    // 资源表行距：10 行 = 265 px（0.9.52 插了「吸收」行，压 2 px 腾位置）
+        /// <summary>
+        /// 资源表最多画几行。
+        /// 【0.9.59】10 → 9：底部的第 10 行位置腾给「地爆天星」按钮（24 px 高，
+        /// 509.5 ~ 533.5，仍在 540 的列高内）。矿脉种类 + 气体种类超过 9 时，
+        /// 多余的部分由表下方的 <see cref="_hint"/> 用「另 N 种未列出」兜底。
+        /// </summary>
+        private const int MaxRows = 9;
+        private const float ListTop = 271f;      // 资源表首行
         private const float WindowPadR = 20f;    // 加宽后右侧至少留这么多
         private const float SlotX = 40f;         // 原版卡槽起始 x（storage-box-0 实测 40）
         private const float SlotY = -90f;        // 原版首行 y
@@ -140,7 +146,9 @@ namespace LogisticsHub
         private Text _power;
         /// <summary>键值表第 3 行：钻孔节拍（43 个 / 1.0s · ×3.00）。</summary>
         private Text _drill;
-        /// <summary>键值表第 4 行：电池（33%　202.8MJ / 30.0GJ　+6.0MW）。</summary>
+        /// <summary>【0.9.52】键值表第 4 行：塔顶大气吸收（3种 · 配1 · 5.1/s）。</summary>
+        private Text _gas;
+        /// <summary>键值表第 5 行：电池（33%　202.8MJ / 30.0GJ　+6.0MW）。</summary>
         private Text _batt;
         private Image _battImg;
         private RectTransform _battFill;
@@ -171,6 +179,19 @@ namespace LogisticsHub
         private OreRow[] _rows;
         private int _stationId = -1;
         private float _next;
+
+        // ---- 0.9.59 地爆天星按钮 ----
+        private Button _purgeBtn;
+        private Image _purgeImg;
+        private Text _purgeTxt;
+        /// <summary>按钮回调要用「当前打开的那座站」，不能靠每帧参数（点击发生在两帧之间）。</summary>
+        private StationComponent _sc;
+        private PlanetFactory _fac;
+        /// <summary>点击后的临时提示（失败原因 / 已启动），2 秒后回到常态文案。</summary>
+        private string _purgeMsg;
+        private float _purgeMsgUntil;
+        private static readonly Color PurgeOn = new Color(0.62f, 0.20f, 0.16f, 0.96f);
+        private static readonly Color PurgeOff = new Color(0.24f, 0.26f, 0.30f, 0.85f);
 
         private class OreRow
         {
@@ -587,9 +608,9 @@ namespace LogisticsHub
             _nuke = Label(_root, "nuke", Pad + 112f, 2f, iw - 112f, 32f, 14, TextFaint,
                           TextAnchor.MiddleRight);
 
-            // ---- 键值表 1：供电 / 功率 / 钻孔 / 电池 ----
+            // ---- 键值表 1：供电 / 功率 / 钻孔 / 吸收 / 电池 ----
             // 标签列固定 46 px（两个汉字 16 px = 32 px，留 14 px 呼吸），
-            // 读数一律从 ValX 起排 —— 四行的读数左边缘在一条竖线上，这就是「表格」。
+            // 读数一律从 ValX 起排 —— 五行的读数左边缘在一条竖线上，这就是「表格」。
             KeyLabel("供电", 44f, 26f);
             _state = Label(_root, "state", ValX, 44f, iw - KeyW, 26f, 20, StOff, TextAnchor.MiddleLeft);
             _state.fontStyle = FontStyle.Bold;
@@ -602,12 +623,17 @@ namespace LogisticsHub
             _drill = Label(_root, "drill", ValX, 94f, iw - KeyW, 24f, 17, TextDim,
                            TextAnchor.MiddleLeft);
 
-            KeyLabel("电池", 118f, 24f);
-            _batt = Label(_root, "batt", ValX, 118f, iw - KeyW, 24f, 17, TextDim,
+            // 【0.9.52】塔顶大气吸收：创世之书给行星配了气体，面板要能看出「吸没吸、吸多少」。
+            KeyLabel("吸收", 118f, 24f);
+            _gas = Label(_root, "gas", ValX, 118f, iw - KeyW, 24f, 17, TextDim,
+                         TextAnchor.MiddleLeft);
+
+            KeyLabel("电池", 142f, 24f);
+            _batt = Label(_root, "batt", ValX, 142f, iw - KeyW, 24f, 17, TextDim,
                           TextAnchor.MiddleLeft);
 
             // 站内电池细条（和原版能量条同一个池子：StationComponent.energy）。
-            RectTransform bb = Node(_root, "batt-bg", Pad, 142f, iw, 4f);
+            RectTransform bb = Node(_root, "batt-bg", Pad, 166f, iw, 4f);
             var bbi = bb.gameObject.AddComponent<Image>();
             bbi.sprite = White();
             bbi.color = BattBg;
@@ -620,40 +646,40 @@ namespace LogisticsHub
             _battFill = bf;
             _battImg = bfi;
 
-            Rule(149f, iw);
+            Rule(173f, iw);
 
             // ---- 键值表 2：科技 / 武器 ----
             // 每行拆成「左值 + 右值」两格各自对齐：0.9.14 之前把一整串拼在一行，
             // 340 px 装不下只能压到 13 px（玩家反馈的字小），拆开后两格互不挤压。
-            KeyLabel("科技", 152f, 22f);
+            KeyLabel("科技", 176f, 22f);
             // 【0.9.37】右格多了「地热×1.9」（地热转换功率也跟矿物利用等级走）。
             // 分割 0.30/0.70（列加宽到 440 之后）：左格 124.8 px 刚好装下
             // 「矿物利用 已解锁」（实测 124），右格 245.2 px 装下
             // 「速度×1.60 耗矿×0.69 地热×1.9」（实测 226），留 19 px 余量。
-            _techLv = Label(_root, "tech-lv", ValX, 152f, iw * 0.30f, 22f, 17, TechLv,
+            _techLv = Label(_root, "tech-lv", ValX, 176f, iw * 0.30f, 22f, 17, TechLv,
                             TextAnchor.MiddleLeft);
-            _techMul = Label(_root, "tech-mul", ValX + iw * 0.30f, 152f, iw - KeyW - iw * 0.30f,
+            _techMul = Label(_root, "tech-mul", ValX + iw * 0.30f, 176f, iw - KeyW - iw * 0.30f,
                              22f, 16, TextDim, TextAnchor.MiddleRight);
 
-            KeyLabel("武器", 175f, 22f);
+            KeyLabel("武器", 199f, 22f);
             // 0.9.37 列加宽后这一行终于不挤了：左格 124.8 px 装「能量+30%」（与原来
             // 「电磁+30%」同为 2 汉字 + 百分比，121 px），
             // 右格 245.2 px 装「激光208 · 电浆1170 · 弹10MJ」（211）。
-            _weapon = Label(_root, "weapon", ValX, 175f, iw * 0.30f, 22f, 17, TechLv,
+            _weapon = Label(_root, "weapon", ValX, 199f, iw * 0.30f, 22f, 17, TechLv,
                             TextAnchor.MiddleLeft);
-            _weaponR = Label(_root, "weapon-r", ValX + iw * 0.30f, 175f,
+            _weaponR = Label(_root, "weapon-r", ValX + iw * 0.30f, 199f,
                              iw - KeyW - iw * 0.30f, 22f, 16, TextDim, TextAnchor.MiddleRight);
 
-            Rule(199f, iw);
+            Rule(223f, iw);
 
             // ---- 概况行：左边「几种 / 多少储量」，右边「自动格占用 / 每格容量」 ----
-            _sumL = Label(_root, "sum-l", Pad, 201f, iw * 0.56f, 20f, 15, TextFaint,
+            _sumL = Label(_root, "sum-l", Pad, 225f, iw * 0.56f, 20f, 15, TextFaint,
                           TextAnchor.MiddleLeft);
-            _sumR = Label(_root, "sum-r", Pad + iw * 0.56f, 201f, iw * 0.44f, 20f, 15, TextFaint,
+            _sumR = Label(_root, "sum-r", Pad + iw * 0.56f, 225f, iw * 0.44f, 20f, 15, TextFaint,
                           TextAnchor.MiddleRight);
 
             // ---- 资源表头：深色条，四列标题各自和数字列同一条右边缘 ----
-            RectTransform th = Node(_root, "thead", Pad, 222f, iw, 24f);
+            RectTransform th = Node(_root, "thead", Pad, 246f, iw, 24f);
             var thi = th.gameObject.AddComponent<Image>();
             thi.sprite = White();
             thi.color = HeaderBg;
@@ -666,6 +692,24 @@ namespace LogisticsHub
             _rows = new OreRow[MaxRows];
             for (int i = 0; i < MaxRows; i++)
                 _rows[i] = BuildRow(i, Pad, ListTop + i * RowPitch, iw);
+
+            // ---- 0.9.59 地爆天星按钮 ----
+            // 位置：资源表第 10 行（MaxRows 已改成 9，所以 271 + 9×26.5 = 509.5），
+            // 24 px 高 → 底边 533.5，仍在 540 的列高内。
+            // 用 Image + Button（不用原版 UIButton）：后者的 prefab 在站体窗口里拿不到，
+            // 而且它自带一套边框/音效，和本面板的配色对不上。
+            RectTransform pbr = Node(_root, "purge", Pad, ListTop + MaxRows * RowPitch, iw, 24f);
+            _purgeImg = pbr.gameObject.AddComponent<Image>();
+            _purgeImg.sprite = White();
+            _purgeImg.type = Image.Type.Sliced;
+            _purgeImg.color = PurgeOff;
+            _purgeBtn = pbr.gameObject.AddComponent<Button>();
+            _purgeBtn.targetGraphic = _purgeImg;
+            _purgeBtn.transition = Selectable.Transition.None;
+            _purgeBtn.onClick.AddListener(OnPurgeClicked);
+            _purgeTxt = Label(pbr, "t", 0f, 0f, iw, 24f, 15, TextMain, TextAnchor.MiddleCenter);
+            _purgeTxt.raycastTarget = false;
+            _purgeTxt.text = "地爆天星 " + StationPurge.Energy(C.PurgeEnergyCost);
 
             _hint = Label(_root, "hint", Pad, ListTop, iw, 110f, 16, TextFaint, TextAnchor.UpperLeft);
             _hint.horizontalOverflow = HorizontalWrapMode.Wrap;
@@ -815,18 +859,26 @@ namespace LogisticsHub
         {
             if (sw == null || sw.transport == null || sw.transport.stationPool == null)
             {
+                PowerRowRestore();
                 Show(false);
                 return;
             }
             int id = sw.stationId;
             if (id <= 0 || id >= sw.transport.stationPool.Length)
             {
+                PowerRowRestore();
                 Show(false);
                 return;
             }
             StationComponent sc = sw.transport.stationPool[id];
             if (sc == null || sc.id != id || !IsOurs(sw.factory, sc))
             {
+                // 【0.9.55】原版站（或别的 mod 的站）必须把电力行**还给原版**：
+                // 这一行是我们用覆盖 Text 改写的，原版两格被停用（`_hostHidden`）。
+                // 之前这里只 Show(false) 隐藏自己的面板，电力行的覆盖层还留在原处、
+                // 显示上一座本站的「电网 33MW / 地热 43.5MW」—— 玩家打开的明明是
+                // 原版星际物流运输站，看到的却是本站的读数（实机截图反馈）。
+                PowerRowRestore();
                 Show(false);
                 return;
             }
@@ -836,6 +888,10 @@ namespace LogisticsHub
             // 原版电力行改造必须**每帧**做：`UIStationWindow._OnUpdate` 每帧都会把
             // powerText / stateText 重写成「断电 / 无法充电」，节流写就会看到 4 Hz 闪烁。
             PowerRow(sc);
+
+            // 按钮回调在两次 Refresh 之间触发，所以「当前站」要留一份引用。
+            _sc = sc;
+            _fac = sw.factory;
 
             if (_stationId != id)
             {
@@ -847,6 +903,32 @@ namespace LogisticsHub
                 return;
             _next = Time.unscaledTime + 0.25f;
             Refresh(false);
+        }
+
+        /// <summary>
+        /// 【0.9.55】把原版电力行还原：重新启用原版两格、隐藏我们的覆盖层。
+        ///
+        /// 覆盖层（<c>_geoMw / _geoMul</c>）是挂在**共享**的 <see cref="UIStationWindow"/> 上的，
+        /// 建好之后一直存在。所以每换一座站都要明确「此刻该谁显示」：
+        /// 本站 → 原版两格停用、覆盖层显示；原版站 → 反过来。
+        /// 少了这一步，原版站会顶着上一座本站的读数（0.9.54 的实机截图就是这个）。
+        /// </summary>
+        private void PowerRowRestore()
+        {
+            if (_geoMw != null && _geoMw.gameObject.activeSelf)
+                _geoMw.gameObject.SetActive(false);
+            if (_geoMul != null && _geoMul.gameObject.activeSelf)
+                _geoMul.gameObject.SetActive(false);
+            if (!_hostHidden)
+                return;
+            _hostHidden = false;
+            if (_sw == null)
+                return;
+            // 原版 `_OnUpdate` 每帧都会把这两格重新写一遍，启用后立刻就是原版读数。
+            if (_sw.powerText != null)
+                _sw.powerText.enabled = true;
+            if (_sw.stateText != null)
+                _sw.stateText.enabled = true;
         }
 
         /// <summary>
@@ -874,11 +956,15 @@ namespace LogisticsHub
             if (_font == null)
                 EnsureFont(_sw);           // 覆盖 Text 要用和右列同一套字体
 
-            float geo = StationDrill.StrengthOf(sc.entityId);
+            int pid = _sw.factory != null && _sw.factory.planet != null ? _sw.factory.planet.id : -1;
+            float geo = StationDrill.StrengthOf(sc.entityId, pid);
             // 【0.9.30】以前这里在「地热强度为 0」时直接返回，保持原版「断电 / 无法充电」；
             // 现在第 10 格有氘棒时核电就是唯一电源，必须继续往下写，否则面板会谎报断电。
             if (geo <= 0.001f && !StationNuclear.HasFuel(sc))
-                return;                       // 还没采样：保持原版
+            {
+                PowerRowRestore();            // 还没采样到地热：这一行交回原版
+                return;
+            }
 
             if (!_powerStyled)
             {
@@ -920,9 +1006,29 @@ namespace LogisticsHub
                 }
             }
 
-            bool on = StationDrill.Powered(sc.entityId);
-            bool grid = StationDrill.GridOn(sc.entityId);
-            float mw = StationDrill.GeoPowerMw(sc.entityId);
+            // 【0.9.55】每帧重申「本站 = 覆盖层显示、原版两格停用」。
+            // 不能只在上面的 `_powerStyled` 里做一次：从原版站切回本站时，
+            // PowerRowRestore() 已经把原版两格重新启用，这里必须再关掉，
+            // 否则原版那行字会和我们的覆盖层叠在同一个位置。
+            if (_geoMw != null && _geoMul != null)
+            {
+                if (!_geoMw.gameObject.activeSelf)
+                    _geoMw.gameObject.SetActive(true);
+                if (!_geoMul.gameObject.activeSelf)
+                    _geoMul.gameObject.SetActive(true);
+                if (!_hostHidden)
+                {
+                    pt.text = "";
+                    st.text = "";
+                    pt.enabled = false;
+                    st.enabled = false;
+                    _hostHidden = true;
+                }
+            }
+
+            bool on = StationDrill.Powered(sc.entityId, pid);
+            bool grid = StationDrill.GridOn(sc.entityId, pid);
+            float mw = StationDrill.GeoPowerMw(sc.entityId, pid);
             float drawMw = StationDrill.GridDrawMw(_sw.factory, sc);
 
             // 【0.9.25】这两格现在回答两个不同的问题：
@@ -999,10 +1105,11 @@ namespace LogisticsHub
                 // 用户反馈的「科技已解锁，面板还写未研究」正是这个场景。
                 // Refresh 内部 2 s 节流，成本可以忽略。
                 MiningTech.Refresh(Time.unscaledTime);
-                bool on = StationDrill.Powered(key);
-                bool grid = StationDrill.GridOn(key);
-                float geo = StationDrill.StrengthOf(key);
-                float mw = StationDrill.GeoPowerMw(key);
+                int pid = _sw.factory != null && _sw.factory.planet != null ? _sw.factory.planet.id : -1;
+                bool on = StationDrill.Powered(key, pid);
+                bool grid = StationDrill.GridOn(key, pid);
+                float geo = StationDrill.StrengthOf(key, pid);
+                float mw = StationDrill.GeoPowerMw(key, pid);
                 // 【0.9.25】实际从电网取用的功率。玩家反馈的「接上电网却看不到当前用多少电」
                 // 就是这一条 —— 状态行直接把它写进去，电力行也同步显示（见 PowerRow）。
                 float drawMw = StationDrill.GridDrawMw(_sw.factory, sc);
@@ -1104,6 +1211,39 @@ namespace LogisticsHub
                     : "暂停 · 需供电";
                 _drill.color = !on ? TextFaint : (limited ? StOff : TextDim);
 
+                // ---- 3b. 吸收：塔顶进气环（0.9.52）----
+                // 创世之书给每颗行星都配了大气（普通行星也有），这里的速率就是
+                // StationGas.Tick 真正在往卡槽里灌的数：gasSpeeds × CollectSpeed。
+                // 0.9.53 起气体自动占**右列自动格**：右列还有空格 → 「分配中」，
+                // 一格都拿不到（矿物占满）→ 「无空格」，等玩家腾格子，绝不挤占左列。
+                PlanetData planet = _sw.factory != null ? _sw.factory.planet : null;
+                int atmoKinds = StationGas.Kinds(planet);
+                int gasConf = StationGas.ConfiguredKinds(sc, planet);
+                if (!on)
+                {
+                    _gas.text = "—";
+                    _gas.color = TextFaint;
+                }
+                else if (atmoKinds == 0)
+                {
+                    _gas.text = "无大气";
+                    _gas.color = TextFaint;
+                }
+                else if (gasConf == 0)
+                {
+                    bool hasRoom = StationGas.FreeAutoSlots(sc) > 0;
+                    _gas.text = atmoKinds + "种 · " + (hasRoom ? "分配中" : "无空格");
+                    _gas.color = TextFaint;
+                }
+                else
+                {
+                    bool gasFull = StationGas.AnyFull(sc, planet);
+                    _gas.text = atmoKinds + "种 · 吸" + gasConf + " · " +
+                                StationGas.ConfiguredRate(sc, planet).ToString("0.#") + "/s" +
+                                (gasFull ? " · 满" : "");
+                    _gas.color = gasFull ? StOff : TextDim;
+                }
+
                 // 【0.9.28】区分「没解锁」和「已解锁但还没升级」：
                 // 0.9.27 只要算出来 Lv0 就写「未研究」，于是科技页明明已经解锁的玩家
                 // 也会看到「未研究」（用户反馈）。现在按 MiningTech.Unlocked 分开写。
@@ -1141,10 +1281,17 @@ namespace LogisticsHub
                 // 少乘一层就会出现「面板写 640、实打 1280」的对不上。
                 int dmgLaser = Mathf.RoundToInt(C.TurretDamage * MiningTech.EnergyWeaponMul * Plugin.DamageMul);
                 int dmgPlasma = Mathf.RoundToInt(C.TurretDamageSpace * MiningTech.EnergyWeaponMul * Plugin.DamageMul);
-                SetTxt(_weapon, "能量+" + wpct + "%");
-                // 0.9.46：基座激光也开始吃站内电量（15 MJ/发），所以「每发耗电」不再只有
-                // 电浆弹一个数 —— 改成「伤害/耗电」成对写，两条线各自的账一眼能对上：
-                //   激光640/15MJ · 电浆3600/20MJ
+                // 【0.9.56】左格从「能量+180%」改成「能量 Lv18」——
+                // 玩家要的是「检测科技等级是多少」，等级和升级页上的数字能直接对上；
+                // 百分比 = 等级 × 10%，由等级推得出来，不必两个都占宽度
+                // （左格只有 124.8 px，「能量 Lv18」实测约 76 px，升到 Lv100 也不顶边）。
+                // 等级本身就是从 energyDamageScale 反推的（见 MiningTech.EnergyTechLevel），
+                // 所以它和右格的单发伤害永远同步，不会出现「等级涨了伤害没涨」。
+                int eLv = MiningTech.EnergyTechLevel;
+                SetTxt(_weapon, "能量 Lv" + eLv);
+                // 0.9.46：基座激光也开始吃站内电量（0.9.61 起 18 MJ/发），所以「每发耗电」
+                // 不再只有电浆弹一个数 —— 改成「伤害/耗电」成对写，两条线各自的账一眼能对上：
+                //   激光1040/18MJ · 电浆3600/20MJ
                 // 宽度：右格 245 px，实测这一串约 210 px（13 px 字号），不顶边。
                 SetTxt(_weaponR, "激光" + dmgLaser + "/" +
                                  (C.LaserShotEnergy / 1_000_000.0).ToString("0.#") + "MJ · 电浆" +
@@ -1175,6 +1322,9 @@ namespace LogisticsHub
                 SetTxt(_batt, (batt * 100f).ToString("0") + "%　" + Energy(sc.energy) + " / " +
                              Energy(sc.energyMax) + (on ? "　+" + chargeMw.ToString("0.0") + "MW" : "　—"));
 
+                // ---- 4b. 地爆天星按钮（0.9.59）----
+                RefreshPurge(sc);
+
                 StationDrill.VeinStats stats = StationDrill.PlanetVeinStats(_sw.factory);
                 int kinds = stats != null ? stats.Items.Count : 0;
                 int autoUsed = 0;
@@ -1194,21 +1344,33 @@ namespace LogisticsHub
                 _sumR.text = "自动" + autoUsed + "/" + (C.MaxItemKinds - C.AutoSlotStart) +
                              " · 每格" + StationDrill.Short(MiningTech.AutoSlotCap(capExtra));
 
-                bool any = false;
+                // 【0.9.54】右列清单要包含塔顶吸进来的气体。
+                //
+                // 这张表原来只列矿脉（PlanetVeinStats），气体不是矿脉 —— 于是 0.9.53
+                // 气体自动占格之后，原版站体窗口（只画 10 个手动格）看不到，
+                // 这里也看不到，玩家实测的结论就是「自动加格子了，但没有结果」。
+                // 气体行排在矿后面：储量列写「大气」、处列写「—」，库存列照常显示站内数量。
+                List<int> gases = StationGas.AutoGasItems(sc, planet);
+                int oreShown = stats != null
+                    ? Mathf.Min(stats.Items.Count, Mathf.Max(0, MaxRows - gases.Count))
+                    : 0;
+                int shown = oreShown + gases.Count;
+
+                bool any = shown > 0;
                 for (int i = 0; i < _rows.Length; i++)
                 {
                     OreRow row = _rows[i];
-                    if (stats == null || i >= stats.Items.Count)
+                    if (i >= shown)
                     {
                         if (row.Root.gameObject.activeSelf)
                             row.Root.gameObject.SetActive(false);
                         continue;
                     }
-                    any = true;
                     if (!row.Root.gameObject.activeSelf)
                         row.Root.gameObject.SetActive(true);
 
-                    int itemId = stats.Items[i];
+                    bool isGas = i >= oreShown;
+                    int itemId = isGas ? gases[i - oreShown] : stats.Items[i];
                     ItemProto proto = LDB.items.Select(itemId);
                     if (row.Icon != null)
                         SetOreIcon(row, proto, itemId);
@@ -1217,8 +1379,16 @@ namespace LogisticsHub
                     // 四列表格：储量 / 处 / 库存各自一格，数字全部右对齐。
                     // 之前是「名字 + 第二行说明」的两行式，10 行里 20 行文字挤在 340 px，
                     // 只能 13 px；改成单行四列之后每格都能给到 16~17 px。
-                    bool inf = stats.IsInfinite(itemId);
-                    if (inf)
+                    if (isGas)
+                    {
+                        // 气体没有「储量」和「矿脉处数」这两个概念，写死成「大气 / —」，
+                        // 和矿行一眼能分开；真正的读数在库存列（吸收速度见上面的「吸收」行）。
+                        SetTxt(row.Amount, "大气");
+                        row.Amount.color = StGrid;
+                        SetTxt(row.Areas, "—");
+                        row.Areas.color = TextFaint;
+                    }
+                    else if (stats.IsInfinite(itemId))
                     {
                         SetTxt(row.Amount, "取之不尽");
                         row.Amount.color = TextDim;
@@ -1345,6 +1515,76 @@ namespace LogisticsHub
         {
             if (t != null && t.text != s)
                 t.text = s;
+        }
+
+        /// <summary>0.9.59：地爆天星按钮的回调（手动触发）。</summary>
+        private void OnPurgeClicked()
+        {
+            if (_sc == null || _fac == null)
+                return;
+
+            string why;
+            if (StationPurge.TryStart(_fac, _sc, true, out why))
+            {
+                _purgeMsg = "已启动 · 全球清洗中";
+            }
+            else
+            {
+                _purgeMsg = why;
+                Plugin.Log.LogInfo("地爆天星: 手动触发失败 —— " + why);
+            }
+            _purgeMsgUntil = Time.unscaledTime + 2f;
+            RefreshPurge(_sc);
+        }
+
+        /// <summary>
+        /// 0.9.59：刷新地爆天星按钮。
+        ///
+        /// 文案同时承担「读数」职责 —— 面板已经没有空行放独立的「耐久」栏
+        /// （键值表 5 行 + 科技表 2 行 + 资源表 9 行正好占满 540），
+        /// 所以耐久百分比直接写在按钮上，和触发判据用的是同一份 CombatStat 数据。
+        /// </summary>
+        private void RefreshPurge(StationComponent sc)
+        {
+            if (_purgeTxt == null || _purgeBtn == null || _purgeImg == null)
+                return;
+
+            float ratio;
+            bool known = StationPurge.Durability(_fac, sc, out ratio);
+            float cd = StationPurge.CooldownLeft(sc.entityId);
+
+            long need = C.PurgeEnergyCost;
+            long fromStation = sc.energy > 0 ? Math.Min(sc.energy, need) : 0L;
+            long rest = need - fromStation;
+            Mecha mecha = GameMain.mainPlayer != null ? GameMain.mainPlayer.mecha : null;
+            bool enough = rest <= 0 || (mecha != null && mecha.coreEnergy >= rest);
+
+            string hp = known ? "耐久 " + (ratio * 100f).ToString("0") + "%" : "耐久 —";
+
+            // 【0.9.65】自动修复 / 干扰带的状态就写在按钮尾部：这两项是常驻被动，
+            // 单独占一行会把资源表挤掉，而「修没修、电障打到几个」又必须看得见。
+            string tag = "";
+            if (StationRepair.IsRepairing(sc.entityId))
+                tag += " 修复中";
+            int empHits = StationEmp.LastHits(sc.entityId);
+            if (empHits > 0)
+                tag += " 电障" + empHits;
+
+            if (Time.unscaledTime < _purgeMsgUntil && !string.IsNullOrEmpty(_purgeMsg))
+                _purgeTxt.text = _purgeMsg;
+            else if (StationPurge.Running)
+                _purgeTxt.text = "全球清洗中 " + StationPurge.ProgressPercent + "%　" + hp + tag;
+            else if (cd > 0f)
+                _purgeTxt.text = "冷却 " + Mathf.CeilToInt(cd) + "s　" + hp + tag;
+            else if (!enough)
+                _purgeTxt.text = "地爆天星 " + StationPurge.Energy(need) + "　能量不足 · " + hp + tag;
+            else
+                _purgeTxt.text = "地爆天星 " + StationPurge.Energy(need) + "　" + hp + tag;
+
+            bool can = !StationPurge.Running && cd <= 0f && enough;
+            _purgeBtn.interactable = can;
+            _purgeImg.color = can ? PurgeOn : PurgeOff;
+            _purgeTxt.color = can ? TextMain : TextFaint;
         }
 
         /// <summary>能量格式化：1 GJ 以下用 MJ（与原版能量条同口径），以上用 GJ。</summary>

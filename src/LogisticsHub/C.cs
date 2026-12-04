@@ -10,13 +10,25 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.45";
+        public const string Version = "0.9.48";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
         public const int ItemId = 8100;
         public const int RecipeId = 320;
-        public const int BuildIndex = 608;
+        /// <summary>
+        /// 建造栏槽位 = 页×100 + 格（页 ≤ 9、格 ≤ 12）。这里只是兜底：
+        /// 运行时 <c>Protos.ResolveBuildIndex()</c> 会按实际占位重挑。
+        /// 【0.9.58】按环境取值：装了星环（OrbitalRing）才让出 608 —— 它的「超空间中继器基座」
+        /// （itemId 6281）写死 <c>BuildIndex = 608</c>，两栋建筑抢同一格时后注册的那个在菜单里点不到。
+        /// 没装星环就用原设计 608，不做任何避让。
+        /// </summary>
+        public const int BuildIndexVanilla = 608;       // 页 6 格 8，原设计
+        public const int BuildIndexOrbitalRing = 611;   // 页 6 格 11，避开星环
+        public static int BuildIndex
+        {
+            get { return ModCompat.HasOrbitalRing ? BuildIndexOrbitalRing : BuildIndexVanilla; }
+        }
 
         /// <summary>
         /// 建造栏可见分类页只有 1..9（UIBuildMenu._OnUpdate 循环 1..9，10/11 是拆除/升级）。
@@ -28,12 +40,42 @@ namespace LogisticsHub
         /// 制造窗口 / 物品选择器的格子号：GridIndex = 类型×1000 + 行×100 + 列（行、列均从 1 起）。
         /// 原版是 8 行 × 14 列（UIItemPicker.RefreshIcons、UIReplicatorWindow.RefreshRecipeIcons
         /// 都判 row&lt;8 &amp;&amp; col&lt;14），越界直接丢弃 —— 之前 2115 的列号是 15，正好被扔掉。
-        /// 这里只作为兜底初值，运行时 ResolveGridCell() 会按实际占位重新挑一个空格。
+        ///
+        /// 【0.9.58】三种环境三个兜底值，由 <see cref="ModCompat"/> 选：
+        ///   · 原版            → 2801（行 8 列 1，就是原来从底行往上挑的落点）；
+        ///   · 创世之书        → 2701（行 7 列 1）：它用 Transpiler 把行数 8 改成 7，
+        ///                       行 8 的格子根本不画，2801 会「图标凭空消失」；
+        ///   · 星环            → 2610（行 6 列 10）：星环的 items / recipes 数据里写死了 2701
+        ///                       （它的格子扩展补丁整段被注释掉了，所以布局仍是原版 8×14，
+        ///                       只是数据占格不同）。行 6 在 8×14 与 7×17 的交集里，三种布局都画得出。
+        /// FixGridCell() 会优先用它（仅星环），被占时才退回扫描。
         /// </summary>
-        public const int GridIndex = 2801;
+        public const int GridIndexVanilla = 2801;
+        public const int GridIndexGenesis = 2701;
+        public const int GridIndexOrbitalRing = 2610;
+        public static int GridIndex
+        {
+            get
+            {
+                if (ModCompat.HasOrbitalRing) return GridIndexOrbitalRing;
+                if (ModCompat.HasGenesis) return GridIndexGenesis;
+                return GridIndexVanilla;
+            }
+        }
         public const int GridType = 2;          // 2 = 建筑页
+        /// <summary>原版格子行数（占位判定用，多算几行不会出错）。</summary>
         public const int GridRows = 8;
+        /// <summary>原版格子列数（占位判定用）。</summary>
         public const int GridCols = 14;
+        /// <summary>
+        /// 创世之书布局下的**行数上限**（7）。它把制造窗口改成 7 行 × 17 列后，行号 8 的格子
+        /// 不再被绘制 —— 装它时只往 1~7 行放。没装就走 <see cref="GridRows"/> 的 8 行。
+        /// </summary>
+        public const int GridSafeRows = 7;
+        /// <summary>
+        /// 创世之书布局下的**列数上限**（取交集 14；它给到 17，但原版只有 14，min 仍是 14）。
+        /// </summary>
+        public const int GridSafeCols = 14;
 
         // ---- 造型尺寸（米）----
         public const float BaseRadius = 8.15f;   // 基座裙边外接圆
@@ -145,6 +187,22 @@ namespace LogisticsHub
         public const int AdvMinerItemId = 2301;
         /// <summary>本站钻孔等价覆盖的矿脉条数：12 个吸气钟，一个钟对一条矿脉。</summary>
         public const int MineBaseVeins = 12;
+        /// <summary>
+        /// 【0.9.45b】每矿脉每秒的**钉死基准**（个/s）。
+        ///
+        /// 数值出处：原版大型采矿机 `minerPeriod = 600000`，
+        /// 每分每矿脉 = 60 × 600000 / 600000 = 60 个/min = **1 个/s**。
+        ///
+        /// 为什么钉死、不再读 LDB：原先的取值方式是在 `LDB.items.dataArray` 里找
+        /// `minerPeriod` 最小的那台当基准，而创世之书（ProjectGenesis 3.2.3）用
+        /// `prefabDescs.json` 覆盖了两个模型：
+        ///   - `ModelID 808`（它的「大抽水机」itemId 6266）= **30000** → 20 个/s·矿脉
+        ///   - `ModelID 256`（大型采矿机）              = 300000 → 2 个/s·矿脉
+        /// 装上它，本站的「1 台」就会挑中抽水机，Lv0 三台从 108 个/s 变成 2160 个/s（20 倍）。
+        /// 本版起 1 台机的定义固定为「原版 300% 大矿机 × 12 条矿脉」= 36 个/s，
+        /// 不随任何 mod 或游戏版本漂移；LDB 的真实值只打进日志做对照（见 StationMiner.Tick）。
+        /// </summary>
+        public const float MineBaseVeinPerSec = 1.0f;
         // 【0.9.49】采矿从「倍率」改成「台数」，口径跟玩家对齐：
         //   1 台 = 原版大型采矿机拉到滑条上限 300%、覆盖 12 条矿脉
         //        = 12 × 60 × 3 = 2160 个/min = 36 个/s（满强度地热、矿物利用 Lv0）
@@ -166,6 +224,21 @@ namespace LogisticsHub
         public const float MineMachinePowerMw = 26.46f;
         /// <summary>单周期硬上限（个）。20 台机 = 720 个/s，给到 8192 足够且不会撑爆仓储。</summary>
         public const int MineCapMax = 8192;
+
+        // ---- 塔顶大气吸收（0.9.52）----
+        // 创世之书给每颗行星都配了大气成分（二氧化硫 / 二氧化碳 / 氮 / 氧…），
+        // 这些气体是化工线的原料，但原版只有「轨道采集器」（只能放气态巨星）能取，
+        // 创世之书另加了一座「大气采集站」（itemId 6267，prefabDesc.stationCollectSpeed = 10）。
+        // 本站塔顶加一圈进气环，口径直接对齐那座采集站：
+        //     每秒每种气体 = planet.gasSpeeds[i] × 10
+        // 只往**已经有这个物品的卡槽**里灌（和海洋水同一条规则），不占空槽、不扣储量。
+        public const bool EnableGasCollect = true;
+        /// <summary>
+        /// 大气吸收倍率。<c>10</c> = 一座原版轨道采集器 / 创世之书大气采集站
+        /// （两者的 <c>PrefabDesc.stationCollectSpeed</c> 都是 10）。
+        /// 每颗行星每种气体的实际速率见 <c>PlanetData.gasSpeeds</c>（创世之书约 0.14~1.3/s）。
+        /// </summary>
+        public const float GasCollectSpeed = 10f;
 
         // ---- 泊位环：上下两层，各 25 个（合计必须 = MaxShips = 50）----
         // 单圈 50 个时相邻只隔 2π·25/50 = 3.14 m，货船长约 6 m 必然首尾重叠；
@@ -354,8 +427,186 @@ namespace LogisticsHub
         /// 注意它同时写进存档（StationComponent.energyMax），老存档要在运行时纠正一次。
         /// </summary>
         public const long MaxEnergyAcc = 30_000_000_000L;   // 30 GJ
+        /// <summary>
+        /// 星环（OrbitalRing）「超空间中继器」的判定线：它的 <c>DispatchSupplyShip</c> /
+        /// <c>DispatchDemandShip</c> Prefix 写的是
+        /// <c>if (station.energyMax != 12000000000) { 禁止翘曲 }</c> ——
+        /// **精确等于** 12 GJ 才放行，30 GJ 和 1 GJ 一样被拦，没有「大于等于」的余地。
+        /// 所以检测到星环时装它的线，用能量池深度换跨星系派船；没装就还是 30 GJ。
+        /// 取值入口统一走 <see cref="OrbitalRingCompat.EnergyAcc"/>，不要再直接读本常量。
+        /// </summary>
+        public const long StarGateEnergyAcc = 12_000_000_000L;   // 12 GJ
         public const long WorkEnergyPerTick = 2_000_000L;
         public const long IdleEnergyPerTick = 100_000L;
+
+        // ---- 地爆天星（全球清洗）----
+        //
+        // 站体被打到耐久见底时甩一发「全球清洗」：约 30 秒内从北极扫到南极，
+        // 把地表的黑雾单位连同植被一起犁一遍，同时把站体耐久回满（这 15 GJ 里
+        // 有一半是拿来修自己的）。
+        //
+        // 触发判据用**原版建筑耐久**：黑雾打建筑时，战斗系统会在
+        // `EntityData.combatStatId` 上挂一条 `CombatStat`，
+        // `hpMax = ModelProto.HpMax × (1 + history.globalHpEnhancement)`。
+        // `combatStatId == 0` 表示这栋建筑从来没挨过打 —— 按满耐久算。
+        // 这也是面板「耐久」一栏的数据源（见 StationPurge.Durability）。
+
+        /// <summary>一次清洗的总代价（原版）：15 GJ。站内电池不够时从机甲核心能量里补。</summary>
+        public const long PurgeEnergyCostVanilla = 15_000_000_000L;
+
+        /// <summary>
+        /// 装了星环（OrbitalRing）时的清洗代价：**10 GJ**。
+        ///
+        /// 星环把站内电池上限压到 12 GJ（它的星门判定要求 energyMax 精确等于 12 GJ，
+        /// 见 <see cref="StarGateEnergyAcc"/>），15 GJ 的价码每次都要从机甲身上倒贴 3 GJ，
+        /// 战斗中机甲电量本来就在掉，很容易凑不齐 → 底牌打不出来。
+        /// 降到 10 GJ 后只需要站内电池就能付清，清洗完还剩约 2 GJ 继续供炮。
+        /// （满池 12 GJ 时：付 10 GJ，剩 2 GJ ≈ 能再撑十几秒激光 + 电浆满载。）
+        /// </summary>
+        public const long PurgeEnergyCostOrbitalRing = 10_000_000_000L;
+
+        /// <summary>
+        /// 一次清洗的总代价：默认 15 GJ，检测到星环时 10 GJ。
+        /// 唯一取值入口 —— 面板文案、能量校验、实际扣除三处都走这里，避免显示与实扣不一致。
+        /// </summary>
+        public static long PurgeEnergyCost
+        {
+            get
+            {
+                return ModCompat.HasOrbitalRing
+                    ? PurgeEnergyCostOrbitalRing
+                    : PurgeEnergyCostVanilla;
+            }
+        }
+
+        /// <summary>站体耐久跌到这个比例（含）以下就自动触发。0.40 = 40%。</summary>
+        public const float PurgeHpTrigger = 0.40f;
+
+        /// <summary>两次清洗之间的冷却（秒）。手动和自动共用同一条冷却。</summary>
+        public const float PurgeCooldown = 60f;
+
+        /// <summary>
+        /// 地毯轰炸持续帧数（60 fps 下 1800 帧 = 30 秒）。
+        ///
+        /// 【0.9.62】内部推进已改为**按秒累计**（<see cref="PurgeSeconds"/>），
+        /// 这个帧数常量只保留给配置文案与旧日志用 —— 推进挂在 <c>GameMain.Update</c> 上，
+        /// 帧率与游戏内倍速都不再影响总时长。
+        /// </summary>
+        public const int PurgeDuration = 1800;
+
+        /// <summary>一次清洗的实际时长（秒）。唯一推进口径，来自 <see cref="PurgeDuration"/> / 60。</summary>
+        public const float PurgeSeconds = PurgeDuration / 60f;
+
+        /// <summary>
+        /// 清洗途中站体所在行星离线超过这么久（秒，真实时间）就作废。
+        ///
+        /// 没有它的话：玩家开着清洗飞去别的星系、而那座站又永远不会再被加载，
+        /// <c>_running</c> 会永久停在 true —— 之后再也不会自动触发，也不会给任何日志。
+        /// </summary>
+        public const float PurgeOfflineTimeout = 300f;
+
+        /// <summary>每发炮弹的中心伤害。黑雾普通地面单位约 3~6 万血，一发清一片。</summary>
+        public const int PurgeBombDamage = 200_000;
+
+        /// <summary>满伤害半径（米）。</summary>
+        public const float PurgeBlastInner = 14f;
+
+        /// <summary>衰减到 0 的半径（米）。原版机枪炮弹约 20 m，这里放大到 34 m 才可能 30 秒盖满全球。</summary>
+        public const float PurgeBlastOuter = 34f;
+
+        /// <summary>伤害随距离的衰减指数（1 = 线性）。</summary>
+        public const float PurgeBlastFalloff = 1.6f;
+
+        /// <summary>命中特效组（原版 `SkillSystem.hitEffects` 的下标，18 = 炮弹爆炸）。</summary>
+        public const int PurgeHitIndex = 18;
+
+        /// <summary>次级命中特效（打在单位身上的小火花），17 = 通用弹着点。</summary>
+        public const int PurgeMinorHitIndex = 17;
+
+        // ================= 自动修复（0.9.65） =================
+
+        /// <summary>
+        /// 自动修复速率：每秒回复 **最大耐久的百分之几**。默认 2 = 50 秒从 0 修满。
+        ///
+        /// 为什么不按「点/秒」：站体 <c>hpMax</c> 来自 <c>ModelProto.HpMax × (1 + globalHpEnhancement)</c>，
+        /// 会随存档的「建筑耐久」升级一起涨，写死点数会越到后期越没用。
+        /// </summary>
+        public const float RepairPercentPerSec = 2f;
+
+        /// <summary>
+        /// 修复 1% 耐久要花的电（MJ）。默认 10 → 修满一管电 = 1 GJ。
+        ///
+        /// 2%/s × 10 MJ = **20 MW**，与站体 200~400 MW 的供电量相比是个零头，
+        /// 不会把采矿和炮塔的电抢光。
+        /// </summary>
+        public const float RepairEnergyPerPercentMj = 10f;
+
+        /// <summary>
+        /// 耐久跌到自动清洗线（40%）以下时，修复速度 ×2 —— 这对应「低于 40% 触发行星清洗**和**自动修复」。
+        /// 代价按实际修出来的量算，所以提速只是让它在被打死之前追上伤害，不是白给。
+        /// </summary>
+        public const float RepairCriticalBoost = 2f;
+
+        // ================= 电磁波干扰带（0.9.68 起「500/发 + 旋转电弧带」） =================
+
+        // 半径**不在这里定义**：运行时直接取 StationTurrets.GroundRangeMeters，
+        // 也就是基座激光的警戒防御圈（默认外壳 43 + 原版激光塔 40 = 83 m，地面按地表弧长量）。
+        // 0.9.65 用的是「外壳 + 10 = 53 m」，与激光圈对不上 —— 玩家要求两者一致，0.9.66 统一。
+
+        /// <summary>
+        /// 【0.9.68】干扰带**每一次命中**的伤害。默认 500（≈ 1 发基座激光）。
+        /// 0.9.65~0.9.67 是「2400 伤害/秒 持续灼烧」，玩家要求改成「一发一发、每发 500」。
+        /// </summary>
+        public const float EmpDamage = 500f;
+
+        /// <summary>
+        /// 【0.9.68】同一个目标两次命中之间的最短间隔（秒）。默认 0.45 → 单目标 ≈ 1111 伤害/s。
+        /// 目标数多时各自独立计时，互不排队。
+        /// </summary>
+        public const float EmpShotInterval = 0.45f;
+
+        /// <summary>
+        /// 【0.9.69】被干扰到的敌人的**减速强度**（原版 <c>EnemyUnitComponent.disturbValue</c>）。
+        /// 0.75 = 移动速度只剩 25%；0 = 不减速。范围 0~1（原版会留 0.05 的最低蠕速）。
+        ///
+        /// <para>
+        /// 0.9.70 起默认值从 0.5 提到 <b>0.75</b>：原版干扰塔的 <c>disturbStrength</c> 来自
+        /// <c>bulletDamage × turretDamageScale × magneticDamageScale × power × 0.01</c>，
+        /// 实测接近满强度（敌人几乎定住）。0.5 在实机上「看不出在减速」。
+        /// </para>
+        /// </summary>
+        public const float EmpSlow = 0.75f;
+
+        /// <summary>
+        /// 【0.9.68】扫描电弧臂的旋转角速度（度/秒）。默认 150 → 2.4 秒转一圈。
+        /// 三条臂 120° 均布，所以看上去是「每 0.8 秒扫过同一方向一次」。
+        /// </summary>
+        public const float EmpSweepDegPerSec = 150f;
+
+        /// <summary>
+        /// 【0.9.68】扫描电弧臂数量：从外壳表面指向警戒圈边缘、绕塔轴匀速旋转。
+        /// </summary>
+        public const int EmpArms = 3;
+
+        /// <summary>
+        /// 干扰带输出时的满功率耗电（MW）。默认 30 → 每秒 30 MJ，从站内电池扣；圈内无敌人不耗电。
+        /// 电池不够时**只停扣电、不停输出**（0.9.66 实机：采矿把电池抽干 → 干扰带一帧都打不出来）。
+        /// </summary>
+        public const float EmpEnergyMw = 30f;
+
+        /// <summary>
+        /// 一帧最多结算几个目标（伤害 + 减速）。
+        /// 0.9.70 从 12 提到 48：12 条以外的那批黑雾既不挨打也不减速，
+        /// 实机上就是「冲进来 20 个，只有前 12 个被电」。
+        /// **电弧表现**另有上限 <see cref="EmpBeamMax"/>，不跟着一起涨。
+        /// </summary>
+        public const int EmpMaxTargets = 48;
+
+        /// <summary>
+        /// 同时挂几条「追敌电弧」的纯表现（0.9.70）。伤害/减速对所有 <see cref="EmpMaxTargets"/> 生效，
+        /// 这里只限制看得见的光束数量 —— 20 条以上会糊成一片，看不出谁挨打。
+        /// </summary>
+        public const int EmpBeamMax = 12;
 
         public const float ShipDockY = BodyY + 24.6f * BodyScale;   // stationShipPos（= 主环中心高度）
         public const float DroneDockY = BodyY + 6.70f * BodyScale;   // stationDronePos = 运输机甲板顶面
@@ -453,11 +704,15 @@ namespace LogisticsHub
         public const float TurretRangeAir = 490f;
         // 【0.9.45】玩家选定「方案 B」：两处基础伤害同时翻倍。
         //   基座激光 160 → 320，间隔 0.22 → 0.18（4 座合计 DPS 5818 → 14222）。
-        //   基座**不吃站内电量**（原版高频激光塔就是纯电武器，靠建筑自身供电），
-        //   所以这一档是纯收益，不进「电浆弹能耗」那本账。
-        //   实际单发仍要乘 history.energyDamageScale（能量武器伤害升级），
-        //   当前存档 ×2.00，所以面板显示 640。
-        public const int TurretDamage = 320;            // 对地单发伤害（基础值，再 × energyDamageScale）
+        //   当时基座还是纯电武器、不占站内电池；**0.9.46 起改为吃站内电量**
+        //   （初始 15 MJ/发，0.9.61 起 18 MJ/发，见 C.LaserShotEnergy），所以「白打」这条从那时起不再成立。
+        //   实际单发仍要乘 history.energyDamageScale（能量武器伤害升级）。
+        // 【0.9.60/0.9.61】玩家要求再提一档：**320 → 520**（+62.5%），间隔 0.18 s 不变；
+        //   同批把电费 15 → 18 MJ/发（+20%）。
+        //   基础口径 4 座合计 DPS 7,111 → 11,556；当前存档 ×2.00 → 单发 1040 / DPS 22,222。
+        //   **不是纯加强**：满速功耗 333 → 400 MW，同样一块电池的持续作战时长降为 83%（15/18），
+        //   但每秒伤害提高 62.5%，净收益仍为正（能量效率 21.3 → 28.9 伤害/MW，详见 C.LaserShotEnergy）。
+        public const int TurretDamage = 520;            // 对地单发伤害（基础值，再 × energyDamageScale）
         public const float TurretFireInterval = 0.18f;  // 对地射击间隔（s）
         /// <summary>
         /// 塔顶电浆炮的太空监控范围，**只作为读不到原版数据时的兜底**：
@@ -479,13 +734,13 @@ namespace LogisticsHub
         /// <summary>
         /// 【0.9.24】「打不动就放」：同一目标连续开火这么多秒还没击毁，判定为打不动的
         /// （无敌单位 / 护盾里 / 别的 mod 的怪），拉黑 <see cref="TurretGiveUpHold"/> 秒换目标。
-        /// 上限：0.9.45 起基座单发 320 / 间隔 0.18 s，8 s 内一座能打 44 发 ≈ 14,222 伤害，
-        /// 足够打死普通黑雾兵，又不会死磕（旧口径 8 s × 4 座 × 160 = 5120 已过时）。
+        /// 上限：0.9.60 起基座单发 520 / 间隔 0.18 s，8 s 内一座能打 44 发 ≈ 22,880 伤害，
+        /// 足够打死普通黑雾兵，又不会死磕（旧口径 0.9.45 的 320 对应 14,080，已过时）。
         /// </summary>
         public const float TurretGiveUpSeconds = 8f;
         public const float TurretGiveUpHold = 6f;
 
-        // ---- 0.9.46：基座激光也吃站内电量（15 MJ/发）----
+        // ---- 0.9.46：基座激光也吃站内电量（原 15 MJ/发，0.9.61 起 18 MJ/发）----
         // 玩家要求：「基座激光每发能耗 15，需要吃站内电量」。
         // 之前基座是白打的（原版高频激光塔靠建筑自身供电，不占站内电池），
         // 0.9.45 伤害翻倍之后它成了纯收益，这次把电费补上，两条武器线才同一本账。
@@ -496,7 +751,14 @@ namespace LogisticsHub
         // 比 0.9.45「不吃电、14,222 DPS」明显更弱，这是玩家明确要的取舍。
         // 想兼顾就调小这个常数：5 MJ/发 → 111 MW（满速 DPS 降到 3,520 但供电轻松），
         // 3 MJ/发 → 67 MW。
-        public const long LaserShotEnergy = 15_000_000L;
+        //
+        // 【0.9.61】单发 320 → 520 之后，玩家要求电费也跟上：15 → **18 MJ/发**（+20%）。
+        //   22.2 发/s × 18 MJ ≈ **400 MW**；加塔顶 327 MW，合计满速 **727 MW**。
+        //   用意是「单发更疼，但不是白送」：能量效率从 0.9.60 的 34.7 降到 **28.9 伤害/MW**
+        //   （0.9.45 的 320/15 MJ 时是 21.3），仍比 0.9.60 之前高约 35%。
+        //   只提 20% 而不按单发比例提 62.5%（≈24.4 MJ）的原因：实际供电多在 160 MW 左右，
+        //   按比例提会把发数压到 6.7 发/s，实际 DPS 反而与 0.9.60 持平，等于白改。
+        public const long LaserShotEnergy = 18_000_000L;
 
         // ---- 0.9.25：电浆炮「上子弹」= 塔顶电力 ----
         // 原版磁化电浆炮本来就不吃实体弹药（DSP 全系炮塔都是能量武器），所以塔顶这 18 座
@@ -517,7 +779,7 @@ namespace LogisticsHub
         //     旧：8.2 发/s × (1800−500) ≈ 10,660 DPS
         //     新：4.1 发/s × (3600−500) ≈ 12,710 DPS（同样 82 MW 供电，+19%）
         //   坏消息是打**小目标**会变慢：一发 3600 秒杀 800 血的小兵，剩下的 2800 是纯浪费，
-        //   而发数只有原来一半。所以「想清小兵」请靠基座激光（0.9.45 已提到 320/0.18s），
+        //   而发数只有原来一半。所以「想清小兵」请靠基座激光（0.9.60 已提到 520/0.18s），
         //   塔顶的定位就是重炮：打太空舰队、打母巢。
         public const long PlasmaShotEnergy = 20_000_000L;
 
@@ -659,6 +921,12 @@ namespace LogisticsHub
         /// <summary>可用的科技 ID 区间（含端点）。EnergyHub 用了 1999。</summary>
         public const int TechIdMin = 1900;
         public const int TechIdMax = 1999;
+        /// <summary>
+        /// 原版科技条数（0.10.35 实测 143）。用来判断「科技表里有没有别人加的科技」：
+        /// 只有原版 + 本站这一条时，<c>Protos.ResolveTechLayout</c> 那一遍跨 MOD 防撞完全没必要跑
+        /// —— 没装任何加科技的 MOD 时直接跳过，不做无意义的全表扫描。
+        /// </summary>
+        public const int VanillaTechCount = 143;
         /// <summary>
         /// 原版「矿物利用」升级科技 ID（TechProto.INFINITE_MINE_TECH_ID）。
         /// 我们的钻孔直接读存档里的三个累计值（miningSpeedScale / miningCostRate / enemyDropScale），

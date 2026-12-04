@@ -30,9 +30,8 @@ namespace LogisticsHub
         /// 按「点对点」比距离容易刚好差几米，这里补一点。</summary>
         private const float CoverPad = 10f;
 
-        private static readonly Dictionary<int, float> _next = new Dictionary<int, float>();
-        private static readonly Dictionary<int, int> _logged = new Dictionary<int, int>(); // 1=已接 2=没找到
-        private static int _planetId = -1;
+        private static readonly Dictionary<long, float> _next = new Dictionary<long, float>();
+        private static readonly Dictionary<long, int> _logged = new Dictionary<long, int>(); // 1=已接 2=没找到
 
         /// <summary>每帧由 <see cref="StationDrill.Tick"/> 调（内部 2 s 节流）。</summary>
         internal static void Ensure(PlanetFactory factory, StationComponent sc)
@@ -43,15 +42,8 @@ namespace LogisticsHub
             if (ps == null || ps.consumerPool == null || ps.netPool == null || factory.entityPool == null)
                 return;
 
-            int pid = factory.planet != null ? factory.planet.id : 0;
-            if (pid != _planetId)
-            {
-                _planetId = pid;
-                _next.Clear();
-                _logged.Clear();
-            }
-
-            int key = sc.entityId;
+            // 【0.9.48】键带 planet.id，多行星同时跑不再互相清空。
+            long key = StationKey.Of(factory, sc.entityId);
             float now = Time.unscaledTime;
             float at;
             _next.TryGetValue(key, out at);
@@ -87,6 +79,10 @@ namespace LogisticsHub
                 }
                 return;
             }
+
+            // ---- C. 不接电网：把自己从「候车网络」摘掉 ----
+            // 见 DetachFromIdle 的注释：留着它，原版每帧往塔顶挂一个「未接电源」。
+            DetachFromIdle(ps, sc);
 
             // ---- B. 无线覆盖兜底 ----
             int foundNet = 0;
@@ -166,6 +162,56 @@ namespace LogisticsHub
             }
         }
 
+        /// <summary>
+        /// 把站体从「候车网络」<c>netPool[0].consumers</c> 里摘掉。
+        ///
+        /// 原版 <c>PowerSystem</c> 的告警段是这么写的（每个逻辑帧都跑）：
+        /// <code>
+        /// if (net == 0)          // 0 号网络 = 还没接进任何电网
+        ///     signPool[entityId].signType = 1;   // = SignData.NO_POWER_CONN「未接电源」
+        /// else if (consumerRatio &lt; 0.1) signType = 2;   // 无电
+        /// else if (consumerRatio &lt; 0.5) signType = 3;   // 电力不足
+        /// </code>
+        /// 也就是说：**只要这栋楼没挂进任何电网，头上就永远是「未接电源」**，
+        /// 跟它自己靠地热/核电/站内电池跑得满不满速毫无关系。
+        ///
+        /// 本站是「地热 / 核电自持的孤岛」，绝大多数时候确实没有电网覆盖 ——
+        /// 于是玩家看到的就是「站明明在满功率挖矿，塔顶却顶着一个没电的图标」。
+        ///
+        /// 摘掉是安全的：原版只在「新增电力节点」时从候车室里挑覆盖到的消费者
+        /// （<c>PowerSystem.OnNodeAdded</c>），而本站接电走的是自己的兜底扫描（下面 B 段），
+        /// 找到覆盖会主动 Insert 进正式网络，不依赖这个候车名单。
+        /// </summary>
+        private static void DetachFromIdle(PowerSystem ps, StationComponent sc)
+        {
+            if (ps == null || ps.netPool == null || ps.netPool[0] == null)
+                return;
+            List<int> idle = ps.netPool[0].consumers;
+            if (idle == null)
+                return;
+            if (idle.Remove(sc.pcId))
+                Plugin.Log.LogInfo("站体电力: 站 id=" + sc.id + " 未接电网，已从候车网络摘出" +
+                                   "（原版会据此在塔顶挂「未接电源」图标）");
+        }
+
+        /// <summary>
+        /// 每帧（很轻）把误报的「未接电源」改写成真实状态。
+        ///
+        /// 只在 <c>signType == 1</c> 上动手：通电 → 0（正常），断电 → 2（无电，这才是有用的提示）。
+        /// 别的状态（缺料 / 未设置 / 未工作…）一个都不碰。
+        /// </summary>
+        internal static void SyncSign(PlanetFactory factory, StationComponent sc, bool on)
+        {
+            if (factory == null || sc == null || sc.entityId <= 0)
+                return;
+            SignData[] signs = factory.entitySignPool;
+            if (signs == null || sc.entityId >= signs.Length)
+                return;
+            if (signs[sc.entityId].signType != SignData.NO_POWER_CONN)
+                return;
+            signs[sc.entityId].signType = on ? 0u : SignData.NO_POWER;
+        }
+
         private static bool InNetwork(PowerSystem ps, int net)
         {
             return net > 0 && net < ps.netPool.Length &&
@@ -175,8 +221,23 @@ namespace LogisticsHub
         /// <summary>换星球 / 拆站时清缓存。</summary>
         internal static void Forget(int entityId)
         {
-            _next.Remove(entityId);
-            _logged.Remove(entityId);
+            Prune(_next, entityId);
+            Prune(_logged, entityId);
         }
+
+        private static void Prune<T>(Dictionary<long, T> d, int entityId)
+        {
+            if (d.Count == 0)
+                return;
+            _tmpKeys.Clear();
+            foreach (long k in d.Keys)
+                if (StationKey.Entity(k) == entityId)
+                    _tmpKeys.Add(k);
+            for (int i = 0; i < _tmpKeys.Count; i++)
+                d.Remove(_tmpKeys[i]);
+            _tmpKeys.Clear();
+        }
+
+        private static readonly List<long> _tmpKeys = new List<long>(4);
     }
 }

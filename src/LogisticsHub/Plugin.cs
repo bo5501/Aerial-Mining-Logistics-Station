@@ -34,7 +34,7 @@ namespace LogisticsHub
         /// <summary>
         /// 【0.9.45】炮塔伤害总倍率（配置 <c>Turret/DamageMul</c>，默认 1.0）。
         ///
-        /// 0.9.45 已经把基础值提到「方案 B」（基座 320 / 塔顶 1800，均再 × 原版能量武器升级）。
+        /// 当前基础值（0.9.60）：基座单发 520 / 塔顶 1800，均再 × 原版能量武器升级。
         /// 这个配置是**额外**的一层，给两种场景用：
         ///   · 玩家觉得还不够强，改 2.0 直接翻倍，不用等新版本；
         ///   · 排查问题 / 做对比测试时调到 0.1，能看清是不是伤害本身导致的差异。
@@ -52,6 +52,55 @@ namespace LogisticsHub
         /// 觉得后期太吃电就调小这一条，不用重编译。
         /// </summary>
         public static float MinePowerMw = C.MineMachinePowerMw;
+
+        /// <summary>
+        /// 【0.9.52】塔顶大气吸收倍率，配置 <c>Gas/CollectSpeed</c>，默认
+        /// <see cref="C.GasCollectSpeed"/> = 10（= 一座原版轨道采集器 /
+        /// 创世之书大气采集站）。填 0 = 关闭吸收。
+        /// </summary>
+        public static float GasCollectSpeed = C.GasCollectSpeed;
+
+        /// <summary>
+        /// 【0.9.59】地爆天星是否**自动**触发，配置 <c>Purge/AutoTrigger</c>，默认开启。
+        /// 关掉之后只能手动点面板按钮；手动不受这条限制（玩家自己点的，拦着没道理）。
+        /// </summary>
+        public static bool PurgeAuto = true;
+
+        /// <summary>
+        /// 【0.9.65】站体自动修复开关，配置 <c>Repair/Enable</c>，默认开启。
+        ///
+        /// 实机问题：清洗跑到一半站体被拆，`_runEntity` 失效，30 秒的轰炸只走了 14% 就作废，
+        /// 15 GJ 照扣。修法不是让建筑免死，而是让它**自己把耐久修回来** ——
+        /// 耐久是原版 CombatStat，我们只要往 `hp` 里补就行，不用碰拆除流程。
+        /// </summary>
+        public static bool RepairEnable = true;
+
+        /// <summary>【0.9.65】自动修复速率（每秒最大耐久的百分比）。</summary>
+        public static float RepairPercentPerSec = C.RepairPercentPerSec;
+
+        /// <summary>【0.9.65】修复 1% 耐久的电费（MJ）。</summary>
+        public static float RepairEnergyPerPercentMj = C.RepairEnergyPerPercentMj;
+
+        /// <summary>【0.9.68】干扰带**每一次命中**的伤害（0 = 关掉干扰带）。</summary>
+        public static float EmpDamage = C.EmpDamage;
+
+        /// <summary>【0.9.68】同一个目标两次命中之间的最短间隔（秒）。</summary>
+        public static float EmpShotInterval = C.EmpShotInterval;
+
+        /// <summary>【0.9.69】被干扰到的敌人的减速强度（0~1，原版 disturbValue）。</summary>
+        public static float EmpSlow = C.EmpSlow;
+
+        /// <summary>【0.9.68】扫描电弧臂旋转角速度（度/秒）。</summary>
+        public static float EmpSweepDegPerSec = C.EmpSweepDegPerSec;
+
+        /// <summary>【0.9.65】干扰带满功率耗电（MW），从站内电池扣。</summary>
+        public static float EmpEnergyMw = C.EmpEnergyMw;
+
+        /// <summary>
+        /// 【0.9.51】总控面板右侧「信息」页签的物料列表：6 行窗口 + 滚轮翻格（20 格全部可看）。
+        /// 关掉就退回「6 行、只显示前 6 个有货格」—— 出问题时可以一键回退。
+        /// </summary>
+        public static bool PanelExpandRows = true;
 
         private static Harmony _harmony;
         private static bool _iconApplied;
@@ -90,7 +139,7 @@ namespace LogisticsHub
             {
                 DamageMul = Config.Bind("Turret", "DamageMul", 1f,
                     "炮塔伤害总倍率（基座激光 + 塔顶电浆都乘这一条），默认 1.0。\n" +
-                    "0.9.45 的基础值：基座单发 320 / 间隔 0.18s，塔顶电浆单发 1800 / 间隔 1.10s，" +
+                    "当前基础值（0.9.60）：基座单发 520 / 间隔 0.18s，塔顶电浆单发 1800 / 间隔 1.10s，" +
                     "再乘原版「能量武器伤害」升级倍率（每级 +10%）。\n" +
                     "这里填 2.0 就是在这之上再翻倍。只影响伤害，" +
                     "**不影响**电浆弹每发能耗（固定 20 MJ，见 C.PlasmaShotEnergy）。\n" +
@@ -120,6 +169,147 @@ namespace LogisticsHub
                 MinePowerMw = C.MineMachinePowerMw;
                 Log.LogWarning("读取采矿耗电配置失败（按 " + C.MineMachinePowerMw + " MW/台 处理）: " +
                                e.Message);
+            }
+
+            try
+            {
+                GasCollectSpeed = Config.Bind("Gas", "CollectSpeed", C.GasCollectSpeed,
+                    "塔顶大气吸收倍率，默认 10 = 一座原版轨道采集器 / 创世之书「大气采集站」\n" +
+                    "（两者的 PrefabDesc.stationCollectSpeed 都是 10）。\n" +
+                    "每秒每种气体 = 行星大气速率（PlanetData.gasSpeeds）× 这个倍率。\n" +
+                    "创世之书里各行星的大气速率约 0.14 ~ 1.3/s，乘 10 就是 1.4 ~ 13/s。\n" +
+                    "在没装创世之书时行星没有大气数据（原版只有气态巨星才有），本功能自动不工作。\n" +
+                    "填 0 = 关闭大气吸收。取值夹在 0 ~ 500。").Value;
+                if (GasCollectSpeed < 0f) GasCollectSpeed = 0f;
+                if (GasCollectSpeed > 500f) GasCollectSpeed = 500f;
+            }
+            catch (Exception e)
+            {
+                GasCollectSpeed = C.GasCollectSpeed;
+                Log.LogWarning("读取大气吸收倍率失败（按 " + C.GasCollectSpeed + " 处理）: " + e.Message);
+            }
+
+            try
+            {
+                PurgeAuto = Config.Bind("Purge", "AutoTrigger", true,
+                    "「地爆天星」是否自动触发，默认开启。\n" +
+                    "站体耐久（原版建筑耐久，黑雾打建筑时才会掉）跌到 " +
+                    (C.PurgeHpTrigger * 100f).ToString("0") + "% 以下时自动清屏，\n" +
+                    "代价 15 GJ（检测到星环 MOD 时降为 10 GJ：先扣站内电池，不够从机甲核心能量补）。\n" +
+                    "填 false = 只保留面板上的手动按钮。\n" +
+                    "每次清洗持续约 " + (C.PurgeDuration / 60) + " 秒（从北极扫到南极），" +
+                    "结束后站体耐久回满，冷却 " + C.PurgeCooldown.ToString("0") + " 秒。").Value;
+            }
+            catch (Exception e)
+            {
+                PurgeAuto = true;
+                Log.LogWarning("读取地爆天星配置失败（按自动开启处理）: " + e.Message);
+            }
+
+            try
+            {
+                float rate = Config.Bind("Repair", "PercentPerSec", C.RepairPercentPerSec,
+                    "自动修复速率（每秒回复最大耐久的百分之几），默认 " +
+                    C.RepairPercentPerSec.ToString("0.#") + " = 约 " +
+                    (100f / C.RepairPercentPerSec).ToString("0") + " 秒从 0 修满。\n" +
+                    "耐久跌到 " + (C.PurgeHpTrigger * 100f).ToString("0") + "% 以下时速度 ×" +
+                    C.RepairCriticalBoost.ToString("0") + "。取值夹在 0 ~ 100。").Value;
+                if (rate < 0f) rate = 0f;
+                if (rate > 100f) rate = 100f;
+
+                float cost = Config.Bind("Repair", "EnergyPerPercentMj", C.RepairEnergyPerPercentMj,
+                    "修复 1% 耐久要花的电（MJ），默认 " +
+                    C.RepairEnergyPerPercentMj.ToString("0.#") + " → 修满一管约 " +
+                    (C.RepairEnergyPerPercentMj / 1000f).ToString("0.##") + " GJ，从站内电池扣。\n" +
+                    "电池不够就按比例少修（不硬停、不倒扣）。填 0 = 免费修复。取值夹在 0 ~ 10000。").Value;
+                if (cost < 0f) cost = 0f;
+                if (cost > 10000f) cost = 10000f;
+
+                RepairPercentPerSec = rate;
+                RepairEnergyPerPercentMj = cost;
+
+                RepairEnable = Config.Bind("Repair", "Enable", true,
+                    "站体自动修复，默认开启。\n" +
+                    "耐久低于 100% 就按 " + rate.ToString("0.#") +
+                    "%/秒 往回升（耐久跌到 " + (C.PurgeHpTrigger * 100f).ToString("0") +
+                    "% 以下时速度 ×" + C.RepairCriticalBoost.ToString("0") + "），" +
+                    "耗电 " + cost.ToString("0.#") + " MJ / 1% 耐久，从站内电池扣。\n" +
+                    "满速时约 " + (rate * cost).ToString("0.#") + " MW。").Value;
+            }
+            catch (Exception e)
+            {
+                RepairEnable = true;
+                RepairPercentPerSec = C.RepairPercentPerSec;
+                RepairEnergyPerPercentMj = C.RepairEnergyPerPercentMj;
+                Log.LogWarning("读取自动修复配置失败（按默认值处理）: " + e.Message);
+            }
+
+            try
+            {
+                EmpDamage = Config.Bind("Emp", "Damage", C.EmpDamage,
+                    "电磁波干扰带**每一次命中**的伤害，默认 " + C.EmpDamage.ToString("0") +
+                    "（≈ 1 发基座激光）。\n" +
+                    "半径固定 = 基座激光警戒圈（默认 83 m，与原版激光塔同口径，不可单独改）；\n" +
+                    "圈里一出现敌人就自动索敌、追着打（电弧跟着目标走），暂停自动停、倍速自动快。\n" +
+                    "伤害与减速（见 Slow）同时生效：进圈的单位一边掉血一边减速。\n" +
+                    "填 0 = 不打伤害，只保留干扰（减速/降射速），也就是「纯干扰塔」模式。\n" +
+                    "取值夹在 0 ~ 200000。").Value;
+                if (EmpDamage < 0f) EmpDamage = 0f;
+                if (EmpDamage > 200000f) EmpDamage = 200000f;
+
+                EmpShotInterval = Config.Bind("Emp", "ShotInterval", C.EmpShotInterval,
+                    "同一个目标两次命中之间的最短间隔（秒），默认 " +
+                    C.EmpShotInterval.ToString("0.##") + " → 单目标 ≈ " +
+                    (C.EmpDamage / C.EmpShotInterval).ToString("0") + " 伤害/s。\n" +
+                    "目标多时各自独立计时，不会排队等前一个。取值夹在 0.05 ~ 10。").Value;
+                if (EmpShotInterval < 0.05f) EmpShotInterval = 0.05f;
+                if (EmpShotInterval > 10f) EmpShotInterval = 10f;
+
+                EmpSlow = Config.Bind("Emp", "Slow", C.EmpSlow,
+                    "被电磁干扰带覆盖的敌人有多慢，默认 " + C.EmpSlow.ToString("0.##") +
+                    "（移动速度只剩 " + ((1f - C.EmpSlow) * 100f).ToString("0") +
+                    "%，开火速率同步下降）。\n" +
+                    "走原版干扰塔同一条 disturbValue，强度还按原版公式随距离衰减" +
+                    "（圈边 ≈ 0.81 倍）；\n" +
+                    "敌人身上已有原版干扰效果时取更强的那个；离开范围后 1~3 秒自然恢复。\n" +
+                    "填 0 = 不减速。取值夹在 0 ~ 1（1 = 几乎定住，原版保留 0.05 蠕速）。").Value;
+                if (EmpSlow < 0f) EmpSlow = 0f;
+                if (EmpSlow > 1f) EmpSlow = 1f;
+
+                EmpSweepDegPerSec = Config.Bind("Emp", "SweepDegPerSec", C.EmpSweepDegPerSec,
+                    "扫描电弧臂的旋转角速度（度/秒），默认 " +
+                    C.EmpSweepDegPerSec.ToString("0") + " → " +
+                    (360f / C.EmpSweepDegPerSec).ToString("0.#") + " 秒转一圈。\n" +
+                    "电弧臂只做表现（damage=0），从外壳表面扫向警戒圈边缘。\n" +
+                    "只在圈里有敌人时出现；圈空 = 警戒状态，一条电弧都不画（敌人走后保留 0.6 s 再收）。\n" +
+                    "填 0 = 不画。\n" +
+                    "取值夹在 0 ~ 1440。").Value;
+                if (EmpSweepDegPerSec < 0f) EmpSweepDegPerSec = 0f;
+                if (EmpSweepDegPerSec > 1440f) EmpSweepDegPerSec = 1440f;
+
+                EmpEnergyMw = Config.Bind("Emp", "PowerMw", C.EmpEnergyMw,
+                    "电磁波干扰带输出时的耗电（MW），默认 " + C.EmpEnergyMw.ToString("0") +
+                    "，从站内电池扣。\n" +
+                    "只在圈内有敌人、真的在输出时扣；待机（警戒）不耗电、无特效。\n" +
+                    "电池不够时只停扣电、不停输出（欠压运行，日志提示一次）。\n" +
+                    "填 0 = 不耗电。取值夹在 0 ~ 2000。").Value;
+                if (EmpEnergyMw < 0f) EmpEnergyMw = 0f;
+                if (EmpEnergyMw > 2000f) EmpEnergyMw = 2000f;
+
+                PanelExpandRows = Config.Bind("Panel", "ExpandRows", true,
+                    "总控面板 → 星际物流 → 点本站，右侧「信息」页签的物料列表。\n" +
+                    "开（默认）= 6 行窗口，鼠标在右侧面板上滚动滚轮按格翻页，20 格都能看到；\n" +
+                    "面板左下角会显示「显示 1-6 / 共 N 格」。\n" +
+                    "关 = 退回原版 6 行（只显示前 6 个有货的格子，不翻页）。").Value;
+            }
+            catch (Exception e)
+            {
+                EmpDamage = C.EmpDamage;
+                EmpShotInterval = C.EmpShotInterval;
+                EmpSlow = C.EmpSlow;
+                EmpSweepDegPerSec = C.EmpSweepDegPerSec;
+                EmpEnergyMw = C.EmpEnergyMw;
+                Log.LogWarning("读取电磁波干扰带配置失败（按默认值处理）: " + e.Message);
             }
 
             try
