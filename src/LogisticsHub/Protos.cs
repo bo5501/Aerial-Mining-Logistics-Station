@@ -1102,19 +1102,29 @@ namespace LogisticsHub
                     if (kv.Value > typeBest) { typeBest = kv.Value; typePage = kv.Key; }
                 if (typePage > 0) bestPage = typePage;
 
-                // 最稳的锚点：原版星际物流运输站自己那一页（我们就是它的升级版）
+                // 最稳的锚点：原版星际物流运输站自己那一页（我们就是它的升级版）。
+                // 【0.9.48 修复】原来比的是本地化名 p.name == "星际物流运输站"，英文客户端
+                // 拿到的 p.name 是 "Interstellar Logistics Station"，永远匹配不上 →
+                // 锚点失效 → 落位漂到别的页/格，而原版建造栏有些格子的按钮根本没绑 UI
+                // （childButtons/childIcons 里是 null），UIBuildMenu._OnUpdate 处理到那格就
+                // 每帧抛 NullReferenceException。改成按 ID 比较，与语言无关。
+                int anchorId = FindItemIdByName(C.RecipeItemName1, "星际物流站",
+                                                "Interstellar Logistics Station");
                 for (int i = 0; i < data.Length; i++)
                 {
                     ItemProto p = data[i];
                     if (p == null || p.ID == self.ID || p.BuildIndex <= 0)
                         continue;
-                    if (p.name != C.RecipeItemName1)
+                    bool hit = anchorId > 0
+                        ? p.ID == anchorId
+                        : (p.name == C.RecipeItemName1 || p.name == "Interstellar Logistics Station");
+                    if (!hit)
                         continue;
                     int pg = p.BuildIndex / 100, sl0 = p.BuildIndex % 100;
-                    if (pg < 1 || pg > C.BuildBarMaxPage || sl0 < 1 || sl0 > 12)
+                    if (pg < 1 || pg > C.BuildBarMaxPage || sl0 < 1 || sl0 > 11)
                         continue;
                     bestPage = pg;
-                    Plugin.Log.LogInfo("建造栏锚点: 「" + p.name + "」在页" + pg + " 格" + sl0);
+                    Plugin.Log.LogInfo("建造栏锚点: 「" + p.name + "」(id=" + p.ID + ") 在页" + pg + " 格" + sl0);
                     break;
                 }
 
@@ -1130,10 +1140,12 @@ namespace LogisticsHub
                         continue;
                     if (p.BuildIndex / 100 != bestPage) continue;
                     int sl = p.BuildIndex % 100;
-                    if (sl >= 1 && sl <= 12) usedPage[sl] = true;
+                    if (sl >= 1 && sl <= 11) usedPage[sl] = true;
                 }
 
-                for (int sl = 1; sl <= 12; sl++)
+                // 【0.9.48】只到 11：UIBuildMenu._OnUpdate 循环 l < 12，读的是 protos[页, l]，
+                // l 与 slot 同号；slot 12 那一格没有对应按钮，放进去等于永远看不见。
+                for (int sl = 1; sl <= 11; sl++)
                     if (!usedPage[sl])
                     {
                         Plugin.Log.LogInfo("建造栏落位: 页" + bestPage + " 格" + sl +
@@ -1365,65 +1377,37 @@ namespace LogisticsHub
             ProtoRegistry.RegisterString(C.LItemName,
                 "Aerial Mining Logistics Station", "空中采矿机物流运输站");
             ProtoRegistry.RegisterString(C.LItemDesc,
-                "A station-grade logistics hub that also mines the planet it stands on.\n" +
-                "12 belt ports around the base; 50 vessel berths on two docking decks (2 x 25, " +
-                "6.3 m apart); 16 low-altitude drone launch lanes; 22 laser turrets (18 on the " +
-                "saucer, 4 on the base) and a 43 m half-sphere shield. Turrets only engage " +
-                "enemies inside their watch range, measured the vanilla way: the 4 base lasers " +
-                "reach 43 m (hull) + 40 m (Laser Turret ground range) = 83 m along the planet's " +
-                "surface, the 18 saucer cannons reach 490 m straight-line against air, and the " +
-                "plasma turret's 6500 m space range against fleets. The real numbers are printed " +
-                "in the log at startup. The saucer guns " +
-                "never shoot at ground units, and air targets must be above the station's " +
-                "zenith; ground targets must be above the horizon. " +
-                "50 interstellar vessels and 200 logistics drones per station.\n" +
-                "A thin energy column rises from the drill base and holds the saucer at 82 m, " +
-                "matching the Dark Fog relay station's hovering height; four thinner bands circle " +
-                "it and carry cargo and command pulses between base and hub.\n" +
-                "The base bores six geothermal wells into the crust and feeds them into the power " +
-                "grid as a geothermal generator (10 MW x ground heat, same sampling as the vanilla " +
-                "geothermal power plant), so a station parked on a hot spot can run off-grid. The " +
-                "drill also scans every resource on the planet - ore veins, crude oil seeps and the " +
-                "ocean (water / sulfuric acid) - auto-fills the mining slots and starts mining. " +
-                "Mining is measured in machines: 1 machine = a vanilla Advanced Mining Machine at " +
-                "300% speed covering 12 veins (2,160/min). The station starts at 3 machines " +
-                "(6,480/min on a full geothermal spot) and every Mineral Exploitation level adds " +
-                "1 more; each machine draws 26.46 MW straight from the station battery " +
-                "(grid, geothermal and fuel rods refill the same pool), and a power shortage " +
-                "throttles output instead of stopping it. " +
-                "The station window shows 10 cargo slots; its right column lists, per resource, how " +
-                "much is left in the ground and how much is already in the station. " +
-                "20 slots x 500,000 items. Slot 10 takes fuel rods (deuteron / antimatter / strange " +
-                "annihilation) as a fusion reactor: 100 MW base, +200 MW for every 3 levels of " +
-                "Mineral Exploitation (300 MW at Lv3, 500 MW at Lv6, ...).",
-                "建在行星轨道层上的超大型物流枢纽，底部钻孔直接开采脚下星球的矿脉。\n" +
-                "基座 12 个传送带接口（每条边中心 1 个，径向朝外）；上下两层停靠环各 25 个泊位" +
-                "（间距 6.3 m）；低空 16 条运输机发射道；" +
-                "22 座激光炮塔（碟顶 18 + 基座 4）与半径 43 m 的半球能量护盾。" +
-                "炮塔只攻击进入监控范围的黑雾，射程按原版对应炮塔的口径算：" +
-                "基座 = 外壳 43 m + 高频激光塔的对地 40 m = 83 m（沿地表弧长量），" +
-                "碟顶对空约 490 m（直线距离），对太空 6500 m" +
-                "（每次启动的日志会打印真实数值）。碟顶只打空中目标、不打地面，" +
-                "空中目标还必须在站址天顶以上；地面目标必须在地平线以上（不隔球面开火）。" +
-                "中继站默认不打，可在配置 Turret/AttackRelay 打开。" +
-                "每站 50 艘星际货船、200 架物流运输机。\n" +
-                "基座是一台钻孔机：裙边钻齿咬进地面、地面被钻出 6 口地脉井（碎石环 + 井口法兰 + " +
-                "井底熔岩），井口三根抽取管斜插回基座，24 条熔岩裂缝从基座往外辐射；" +
-                "中央一道细光柱把碟形站体托到 82 m 高（与黑雾中继站同高，中间没有实体塔身），" +
-                "光柱外围还有 4 条细能量带在底座与塔顶之间来回传送物资与指令。\n" +
-                "底座本身就是一台地热发电机组：取地热的方式与原版地热发电机完全一致" +
-                "（基座周围 5 点地形采样），功率 10 MW × 地热强度（再乘「矿物利用」倍率：" +
-                "每级 +15%，最高 ×4），直接充进站内电池；建在热的地方甚至不用接电缆也能自己转。\n" +
-                "钻孔会扫描本星球的全部资源 —— 矿脉、原油油渗、以及海洋（水 / 硫酸），" +
-                "自动占用 10 格采矿仓储并开始供应。\n" +
-                "采矿速度按「台数」算：1 台 = 原版大型采矿机拉到 300% 并覆盖 12 条矿脉" +
-                "（2160 个/min）；本站基准 3 台（6480 个/min，满强度地热），" +
-                "每台耗电 26.46 MW，直接从站内电池扣（电网 / 地热 / 核电往同一个池子补）。" +
-                "「矿物利用」每升一级加 1 台，耗电同步增加；电量不足时按比例降速而不是直接停。\n" +
-                "站体窗口里就是全部物资界面：左边 10 格卡槽留给你自己配货，右边一列是只读的" +
-                "采矿情况（每种资源还剩多少、站里已存多少）。每格 50 万。\n" +
-                "左列第 10 格是燃料格：放氘核 / 反物质 / 奇异湮灭燃料棒就是核电，" +
-                "输出 100 MW 起，矿物利用每满 3 级 +200 MW（Lv3 = 300、Lv6 = 500…）。");
+                "A station-grade logistics hub that mines the planet it stands on.\n" +
+                "12 belt ports; two docking decks of 25 berths each; 16 drone launch lanes; " +
+                "50 vessels and 200 drones per station.\n" +
+                "22 turrets (18 on the saucer, 4 on the base) with a 43 m shield: 83 m along the " +
+                "ground, 193 m against air, 10.5 km against fleets. The saucer only engages air " +
+                "and space; relay stations are ignored unless Turret/AttackRelay is on.\n" +
+                "The base is a drill and a geothermal generator at once: 10 MW x ground heat x " +
+                "(1 + 0.15 per Mineral Exploitation level, up to x4), feeding its own battery - " +
+                "a station on a hot spot can run off-grid.\n" +
+                "Scans every resource on the planet (ore, crude oil, ocean) and fills 10 mining " +
+                "slots automatically. Mining runs 3 + Mineral Exploitation levels machines; " +
+                "1 machine = 2,160/min at 26.46 MW, throttled (not stopped) on low power.\n" +
+                "20 slots x 500,000: 10 for manual cargo, 10 for the drill. Slot 10 takes fuel " +
+                "rods as a fusion reactor: 100 MW, +200 MW every 3 Mineral Exploitation levels.\n" +
+                "An energy column lifts the saucer to 82 m (same height as a Dark Fog relay), " +
+                "with 4 thinner bands carrying cargo between base and hub.",
+                "建在行星轨道层上的超大型物流枢纽，底部钻机直接开采脚下星球。\n" +
+                "12 个传送带接口；上下两层泊位各 25 个；16 条运输机发射道；" +
+                "每站 50 艘星际货船、200 架运输机。\n" +
+                "22 座炮塔（碟顶 18 + 基座 4）配 43 m 护盾：地面 83 m（地表弧长）、" +
+                "对空 193 m、对太空 10.5 km。碟顶只打空中与太空，中继站默认不打" +
+                "（Turret/AttackRelay）。\n" +
+                "底座既是钻孔机也是地热发电机：功率 10 MW × 地热强度 ×" +
+                "（1 + 0.15 × 矿物利用等级，上限 ×4），直接充站内电池，建在热点可不接电缆。\n" +
+                "自动扫描全星球资源（矿脉 / 原油 / 海洋）并占用 10 格采矿仓储；" +
+                "采矿台数 = 3 + 矿物利用等级，1 台 = 2160/min、耗电 26.46 MW，电量不足按比例降速。\n" +
+                "20 格卡槽 × 50 万：左 10 格手动配货，右 10 格留给钻机；" +
+                "第 10 格放燃料棒即核电，100 MW 起，矿物利用每满 3 级 +200 MW。\n" +
+                "中央光柱把碟体托到 82 m（与黑雾中继站同高），外围 4 条能量带在底座与塔顶之间送货。");
+
+
             ProtoRegistry.RegisterString(C.LTechName,
                 "Aerial Mining Hub",
                 "空中采矿枢纽");

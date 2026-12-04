@@ -280,16 +280,19 @@ namespace LogisticsHub
                     return;
                 }
 
-                // 表里没有：先看目标格空不空，再顺延，最后全表找空格
+                // 表里没有：先看目标格空不空，再在**同页** 1..11 顺延。
+                // 【0.9.48】不再「全表找空格」：原版建造栏有些格子的按钮根本没绑 UI
+                // （childButtons / childIcons 里是 null），UIBuildMenu._OnUpdate 处理到那一格
+                // 会每帧抛 NullReferenceException。宁可这一版不放，也别把玩家的建造栏搞炸。
                 bool placed = false;
-                if (page >= 1 && page < pgN && slot >= 1 && slot < slN && protos[page, slot] == null)
+                if (page >= 1 && page < pgN && slot >= 1 && slot <= 11 && protos[page, slot] == null)
                 {
                     protos[page, slot] = item;
                     placed = true;
                 }
                 if (!placed && page >= 1 && page < pgN)
                 {
-                    for (int s = 1; s <= 12 && !placed; s++)
+                    for (int s = 1; s <= 11 && !placed; s++)
                         if (protos[page, s] == null)
                         {
                             protos[page, s] = item;
@@ -298,17 +301,9 @@ namespace LogisticsHub
                         }
                 }
                 if (!placed)
-                {
-                    for (int p = 1; p < pgN && !placed; p++)
-                        for (int s = 1; s <= 12 && !placed; s++)
-                            if (protos[p, s] == null)
-                            {
-                                protos[p, s] = item;
-                                placed = true;
-                                Plugin.Log.LogWarning("建造栏: 页" + page + " 已满，改放 [" + p + "," + s + "]");
-                            }
-                }
-                Plugin.Log.LogInfo("建造栏注册: 目标[" + page + "," + slot + "] → " + (placed ? "OK" : "失败"));
+                    Plugin.Log.LogWarning("建造栏: 页" + page + " 没有空位，保留 BuildIndex=" +
+                                          item.BuildIndex + "（不跨页硬塞，避免落到没绑按钮的格子）");
+                Plugin.Log.LogInfo("建造栏注册: 目标[" + page + "," + slot + "] → " + (placed ? "OK" : "跳过"));
 
                 for (int p = 1; p < pgN && p <= 10; p++)
                 {
@@ -345,24 +340,256 @@ namespace LogisticsHub
     }
 
     /// <summary>
+    /// 【0.9.48】建造栏某一格的按钮是否真的存在。
+    ///
+    /// <para>
+    /// 原版 <c>UIBuildMenu</c> 的 <c>childButtons / childBgs / childIcons / childTips /
+    /// childNumTexts</c> 是 prefab 上序列化的数组，<b>个别下标天然是 null</b>
+    /// （原版从没在那些格放过东西，所以一直没人踩）。
+    /// 而 <c>_OnUpdate</c> 遇到 <c>protos[页, 格] != null</c> 时会无条件访问它们 ——
+    /// 谁把物品塞进这种格子，谁就让玩家每次打开那一页刷
+    /// <c>NullReferenceException at UIBuildMenu._OnUpdate</c>。
+    /// </para>
+    /// </summary>
+    internal static class BuildMenuSlots
+    {
+        private static readonly string[] FieldNames =
+        {
+            "childButtons", "childBgs", "childIcons", "childTips", "childNumTexts",
+        };
+
+        private static System.Reflection.FieldInfo[] _fields;
+
+        private static System.Reflection.FieldInfo[] Fields
+        {
+            get
+            {
+                if (_fields != null)
+                    return _fields;
+                var list = new System.Collections.Generic.List<System.Reflection.FieldInfo>();
+                for (int i = 0; i < FieldNames.Length; i++)
+                {
+                    System.Reflection.FieldInfo f = AccessTools.Field(typeof(UIBuildMenu), FieldNames[i]);
+                    if (f != null)
+                        list.Add(f);
+                }
+                _fields = list.ToArray();
+                return _fields;
+            }
+        }
+
+        /// <summary>该格在 UI 上是否可用：所有数组都有这一项、且都不是 null。</summary>
+        internal static bool Ok(UIBuildMenu menu, int slot)
+        {
+            if (menu == null || slot < 0)
+                return false;
+
+            System.Reflection.FieldInfo[] fs = Fields;
+            if (fs.Length == 0)
+                return true;                    // 读不到字段就不拦（宁可不校正，也别乱挪）
+
+            for (int i = 0; i < fs.Length; i++)
+            {
+                Array arr = fs[i].GetValue(menu) as Array;
+                if (arr == null || slot >= arr.Length)
+                    return false;
+                if (arr.GetValue(slot) == null)
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
     /// 建造栏每次打开都把 staticLoaded 复位、重跑 StaticLoad。
     /// 这样不管开局那次 StaticLoad 跑得多早，只要 LDB 已经就绪，我们就能进表。
+    ///
+    /// <para>
+    /// 【0.9.48】顺带做一次「落位安全校正」：英文客户端里锚点名匹配不上，
+    /// 落位可能漂到原版没绑按钮的格子，导致 <c>_OnUpdate</c> 每帧空引用。
+    /// 这里在 UI 已经建好的时刻检查我们的格子，不安全就搬到最近的空格。
+    /// </para>
     /// </summary>
     [HarmonyPatch(typeof(UIBuildMenu), "_OnOpen")]
     internal static class Patch_BuildMenuOpen
     {
-        private static void Prefix()
+        private static void Prefix(UIBuildMenu __instance)
         {
             try
             {
                 if (Patch_BuildMenuDiag.StaticLoadedField != null)
                     Patch_BuildMenuDiag.StaticLoadedField.SetValue(null, false);
                 UIBuildMenu.StaticLoad();
+
+                // 必须放在 StaticLoad 之后：这时 protos 里才有我们的位置可检查。
+                RelocateIfUnsafe(__instance);
             }
             catch (Exception e)
             {
                 Plugin.Log.LogWarning("重跑 StaticLoad 失败: " + e.Message);
             }
+        }
+
+        /// <summary>我们的建筑若落在「按钮不存在」的格子上，换到最近的安全空格。</summary>
+        private static bool _okLogged;
+
+        private static void RelocateIfUnsafe(UIBuildMenu menu)
+        {
+            if (menu == null || Patch_BuildMenuDiag.ProtosField == null)
+                return;
+
+            ItemProto[,] protos = Patch_BuildMenuDiag.ProtosField.GetValue(null) as ItemProto[,];
+            if (protos == null)
+                return;
+
+            int at = Patch_BuildMenuDiag.Placed(protos);
+            if (at < 0)
+                return;                          // 还没进表，交给 StaticLoad
+
+            int page = at / 100, slot = at % 100;
+            if (BuildMenuSlots.Ok(menu, slot))
+            {
+                if (!_okLogged)
+                {
+                    _okLogged = true;
+                    Plugin.Log.LogInfo("建造栏: 页" + page + " 格" + slot + " 的按钮齐全（不会空引用）");
+                }
+                return;
+            }
+
+            ItemProto item = Protos.FindItem();
+            int alt = FindSafeSlot(menu, protos, page);
+            if (alt < 0)
+            {
+                Plugin.Log.LogWarning("建造栏: 页" + page + " 格" + slot +
+                                      " 的原版按钮缺失（打开这页会刷空引用），但找不到其它安全格；" +
+                                      "请把 BuildIndex 改到别的页");
+                return;
+            }
+
+            protos[page, slot] = null;
+            protos[alt / 100, alt % 100] = item;
+            if (item != null)
+                item.BuildIndex = alt;
+            Plugin.Log.LogWarning("建造栏: 页" + page + " 格" + slot +
+                                  " 的按钮在原版 prefab 里是空的（会导致打开该页刷空引用）→ 已改放 页" +
+                                  (alt / 100) + " 格" + (alt % 100));
+        }
+
+        private static int FindSafeSlot(UIBuildMenu menu, ItemProto[,] protos, int page)
+        {
+            int pgN = protos.GetLength(0), slN = protos.GetLength(1);
+
+            for (int s = 1; s <= 11 && s < slN; s++)
+                if (protos[page, s] == null && BuildMenuSlots.Ok(menu, s))
+                    return page * 100 + s;
+
+            for (int p = 1; p <= 9 && p < pgN; p++)
+            {
+                if (p == page)
+                    continue;
+                for (int s = 1; s <= 11 && s < slN; s++)
+                    if (protos[p, s] == null && BuildMenuSlots.Ok(menu, s))
+                        return p * 100 + s;
+            }
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.48】建造栏 <c>_OnUpdate</c> 的兜底网。
+    ///
+    /// <para>
+    /// 只要 <c>protos</c> 里某个物品落在「按钮没绑」的格子上，原版就会每帧抛空引用，
+    /// 刷满日志、把后面的 UI 更新全打断。真实用户（英文客户端 / 干净安装）已经踩到。
+    /// 这里捕获并<b>吞掉</b>异常（只打一次带诊断的日志），让游戏至少能玩；
+    /// 根治靠 <see cref="Patch_BuildMenuOpen.RelocateIfUnsafe"/> 把格子挪走。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(UIBuildMenu), "_OnUpdate")]
+    internal static class Patch_BuildMenuGuard
+    {
+        private static int _reported;
+
+        private static Exception Finalizer(UIBuildMenu __instance, Exception __exception)
+        {
+            if (__exception == null)
+                return null;
+
+            // 只吞「建造栏格子没绑按钮」这一类空引用；别的异常原样抛回去，
+            // 免得把游戏自己的真 bug 藏起来。
+            if (!(__exception is NullReferenceException) && !(__exception is IndexOutOfRangeException))
+                return __exception;
+
+            if (_reported++ < 3)
+            {
+                try { Report(__instance, __exception); }
+                catch { }
+            }
+            return null;                        // 吞掉，别让它每帧刷屏
+        }
+
+        internal static int Category(UIBuildMenu menu)
+        {
+            try
+            {
+                System.Reflection.FieldInfo f = AccessTools.Field(typeof(UIBuildMenu), "currentCategory");
+                return f != null ? (int)f.GetValue(menu) : -1;
+            }
+            catch { return -1; }
+        }
+
+        private static void Report(UIBuildMenu menu, Exception e)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append("建造栏 UI 空引用（已吞掉，不再刷屏）: ").Append(e.GetType().Name)
+              .Append(": ").Append(e.Message);
+            try { sb.Append("  当前分类 = ").Append(Patch_BuildMenuGuard.Category(menu)); }
+            catch { }
+
+            try
+            {
+                ItemProto[,] protos = Patch_BuildMenuDiag.ProtosField != null
+                    ? Patch_BuildMenuDiag.ProtosField.GetValue(null) as ItemProto[,]
+                    : null;
+                if (protos != null)
+                {
+                    sb.Append("\n  我们的位置: ").Append(Patch_BuildMenuDiag.Placed(protos));
+                    for (int p = 1; p <= 9; p++)
+                    {
+                        var line = new System.Text.StringBuilder();
+                        bool any = false;
+                        for (int s = 0; s <= 12; s++)
+                        {
+                            ItemProto q = protos[p, s];
+                            if (q == null) { line.Append('.'); continue; }
+                            any = true;
+                            line.Append(q.ID == C.ItemId ? '#' : 'o');
+                        }
+                        if (any)
+                            sb.Append("\n  页").Append(p).Append(": ").Append(line);
+                    }
+                }
+
+                for (int i = 0; i < 5; i++)
+                {
+                    string n = i == 0 ? "childButtons" : i == 1 ? "childBgs" : i == 2 ? "childIcons"
+                             : i == 3 ? "childTips" : "childNumTexts";
+                    System.Reflection.FieldInfo f = AccessTools.Field(typeof(UIBuildMenu), n);
+                    Array arr = f != null ? f.GetValue(menu) as Array : null;
+                    if (arr == null) { sb.Append("\n  ").Append(n).Append(" = null"); continue; }
+
+                    var bad = new System.Text.StringBuilder();
+                    for (int k = 0; k < arr.Length; k++)
+                        if (arr.GetValue(k) == null)
+                            bad.Append(k).Append(',');
+                    sb.Append("\n  ").Append(n).Append(" len=").Append(arr.Length)
+                      .Append(" 空下标: ").Append(bad.Length > 0 ? bad.ToString() : "无");
+                }
+            }
+            catch { }
+
+            Plugin.Log.LogWarning(sb.ToString());
         }
     }
 
