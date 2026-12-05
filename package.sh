@@ -17,7 +17,10 @@ SRC="$ROOT/src/LogisticsHub"
 DIST="$ROOT/dist"
 STAGE="$DIST/stage"
 NAME="AerialMiningLogisticsStation"          # 必须与 manifest.name 一致
-PY="/c/Users/Administrator/AppData/Local/Python/bin/python"
+# Python 只用来打包 zip 和做校验，不依赖第三方库（Pillow 不一定装）。
+# 允许用环境变量覆盖：PY=/path/to/python bash package.sh
+PY="${PY:-$(command -v python3 || command -v python)}"
+[ -n "$PY" ] || { echo "!! 找不到 python，可用 PY=/path/to/python bash package.sh 指定" >&2; exit 1; }
 
 VERSION="$(sed -n 's/.*public const string Version = "\([0-9.]*\)".*/\1/p' "$SRC/C.cs" | head -1)"
 if [ -z "$VERSION" ]; then
@@ -79,9 +82,7 @@ PY
 
 echo "== 4/5 校验（Thunderstore 规则）"
 "$PY" - "$ZIP" "$NAME" "$VERSION" <<'PY'
-import json, re, sys, zipfile
-from PIL import Image
-import io
+import json, re, struct, sys, zipfile
 
 path, want_name, want_ver = sys.argv[1], sys.argv[2], sys.argv[3]
 ok = True
@@ -108,15 +109,17 @@ with zipfile.ZipFile(path) as z:
         if "/" in n or "\\" in n:
             bad("条目不在根目录: " + n)
 
-    # icon
+    # icon：直接读 PNG 的 IHDR，不依赖 Pillow
     if "icon.png" in names:
-        im = Image.open(io.BytesIO(z.read("icon.png")))
-        if im.size == (256, 256):
-            good("icon.png 256x256 (%s, %d B)" % (im.mode, len(z.read("icon.png"))))
-        else:
-            bad("icon.png 尺寸 %s，必须 256x256" % (im.size,))
-        if im.format != "PNG":
+        raw = z.read("icon.png")
+        if raw[:8] != b"\x89PNG\r\n\x1a\n":
             bad("icon 不是 PNG")
+        else:
+            w, h, depth, ctype = struct.unpack(">IIBB", raw[16:26])
+            if (w, h) == (256, 256):
+                good("icon.png 256x256 (%d B, 位深 %d, 颜色类型 %d)" % (len(raw), depth, ctype))
+            else:
+                bad("icon.png 尺寸 %dx%d，必须 256x256" % (w, h))
 
     # manifest
     if "manifest.json" in names:

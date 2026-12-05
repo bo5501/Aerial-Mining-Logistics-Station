@@ -16,7 +16,9 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <GameDir Condition="'$(GameDir)'==''">D:\Program Files (x86)\Steam\steamapps\common\Dyson Sphere Program</GameDir>
+    <!-- 游戏安装目录。换机器 / 换 Steam 库时用 dotnet build -p:GameDir=... 覆盖即可
+         （2026-12 实测在本机 H 盘；旧默认值 D:\Program Files (x86)\Steam 已失效）。 -->
+    <GameDir Condition="'$(GameDir)'==''">H:\SteamLibrary\steamapps\common\Dyson Sphere Program</GameDir>
     <ManagedDir>$(GameDir)\DSPGAME_Data\Managed</ManagedDir>
     <!-- 引用所在的 profile：lianji-mod 已废弃（2026-12-04 只剩 Default / ceshi），
          测试档统一用 ceshi。要换档编译就 dotnet build -p:ProfileDir=... -->

@@ -372,14 +372,19 @@ namespace LogisticsHub
         /// </summary>
         private static void PickFreeTechId()
         {
-            if (C.TechId < 2000 && C.TechId >= 1000 && !TechExists(C.TechId))
+            // 【0.9.77】星环（OrbitalRing）把 1900~1992 整段占了（实测 111 条科技，
+            // 只空 1905~1910、1918）。我们默认的 1997 本来就在区间外，
+            // 但 LDBTool 的 CustomID.cfg / 别的 mod 可能把 TechId 改到那段里，
+            // 所以「空不空」之外还要判一次「是不是星环的区间」。
+            if (C.TechId < 2000 && C.TechId >= 1000 &&
+                !TechExists(C.TechId) && !OrbitalRingCompat.TechIdReserved(C.TechId))
                 return;
 
             for (int id = C.TechIdMax; id >= C.TechIdMin; id--)
             {
-                if (TechExists(id))
+                if (TechExists(id) || OrbitalRingCompat.TechIdReserved(id))
                     continue;
-                Plugin.Log.LogWarning("科技 ID " + C.TechId + " 已被占用，改用 " + id);
+                Plugin.Log.LogWarning("科技 ID " + C.TechId + " 已被占用（或落在星环的 1900~1992 区间），改用 " + id);
                 C.TechId = id;
                 return;
             }
@@ -794,6 +799,8 @@ namespace LogisticsHub
                 return 0;
             for (int id = C.TechIdMax; id >= C.TechIdMin; id--)
             {
+                if (OrbitalRingCompat.TechIdReserved(id))
+                    continue;
                 bool used = false;
                 var data = set.dataArray;
                 for (int i = 0; i < data.Length; i++)
@@ -1030,6 +1037,10 @@ namespace LogisticsHub
             // 科技放最后：它要借 item 的图标，也要借已经进表的配方建 unlockRecipeArray。
             PreloadTech(FindTech());
 
+            // 装了星环就把「因此改用了什么」打一行，出问题时不用猜。
+            try { OrbitalRingCompat.LogState(); }
+            catch (Exception e) { Plugin.Log.LogWarning("星环兼容日志失败: " + e.Message); }
+
             Plugin.Log.LogInfo("mod proto 预加载完成");
         }
 
@@ -1120,6 +1131,7 @@ namespace LogisticsHub
                 bool[,] used = new bool[C.GridRows, C.GridCols];
                 Mark(LDB.items.dataArray, used, item);
                 Mark(LDB.recipes.dataArray, used, recipe);
+                MarkReservedGrid(used);
 
                 // 装了创世之书才需要躲开第 8 行（它把行数 Transpiler 成 7，行 8 的格子不绘制）；
                 // 没装就按原版 8 行挑，不做任何收缩。
@@ -1179,6 +1191,34 @@ namespace LogisticsHub
             catch (Exception e)
             {
                 Plugin.Log.LogWarning("挑格子失败: " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// 把星环（OrbitalRing）写死在它 <c>data/items_mod.json</c> 里的制造页格子标成已占用。
+        ///
+        /// 为什么不靠 <see cref="Mark"/> 扫 LDB：扫描只能看到「已经进表」的 proto，
+        /// 而两个 mod 的 <c>PreAddDataAction</c> 谁先跑取决于 BepInEx 的插件加载顺序。
+        /// 万一我们这边先算，星环的 32 个格子还不在表里，就会挑到它的席位上
+        /// （2701 / 2801 两个最容易撞，因为原版落位也爱往那两行放）。
+        /// 装星环时把它们静态标掉，顺序就不再重要。
+        /// </summary>
+        private static void MarkReservedGrid(bool[,] used)
+        {
+            if (!OrbitalRingCompat.Present)
+                return;
+
+            IList<int> reserved = OrbitalRingCompat.ReservedGridCellList;
+            for (int i = 0; i < reserved.Count; i++)
+            {
+                int g = reserved[i];
+                int type = g / 1000;
+                if (type != C.GridType)
+                    continue;
+                int row = (g - type * 1000) / 100 - 1;
+                int col = g % 100 - 1;
+                if (row >= 0 && row < C.GridRows && col >= 0 && col < C.GridCols)
+                    used[row, col] = true;
             }
         }
 
@@ -1299,6 +1339,20 @@ namespace LogisticsHub
                         continue;
                     if (p.BuildIndex / 100 != bestPage) continue;
                     int sl = p.BuildIndex % 100;
+                    if (sl >= 1 && sl <= 11) usedPage[sl] = true;
+                }
+
+                // 【0.9.77】星环（OrbitalRing）的建造栏格写死在它的数据里，不参与运行时扫描。
+                // 我们这一遍扫的是 LDB 实占，而两个 mod 的 PreAddDataAction 谁先跑取决于插件加载顺序 ——
+                // 万一我们先算，它的 608（超空间中继器基座）等 30 个格子还不在表里，
+                // 就会把本站放到它的席位上，结果是一栋建筑在建造栏里点不到。
+                // 所以装星环时按静态表把它的预定格直接标成已占。
+                IList<int> reservedSlots = OrbitalRingCompat.ReservedBuildSlotList;
+                for (int i = 0; i < reservedSlots.Count; i++)
+                {
+                    int b = reservedSlots[i];
+                    if (b / 100 != bestPage) continue;
+                    int sl = b % 100;
                     if (sl >= 1 && sl <= 11) usedPage[sl] = true;
                 }
 

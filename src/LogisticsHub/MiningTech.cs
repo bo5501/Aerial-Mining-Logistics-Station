@@ -278,9 +278,20 @@ namespace LogisticsHub
                     if (lvBySpeed < 0)
                         lvBySpeed = 0;
 
-                    lv = lvTech;
-                    if (lvBySpeed - lv > 1 || lv - lvBySpeed > 1)
-                        lv = lvBySpeed;
+                    // 【0.9.84】取两者较大值，不再「差超过 1 级才采信倍率」。
+                    //
+                    // 实机日志（0.9.83）：
+                    //   采矿科技: 矿物利用 Lv3 … [curLevel=6 protoLevel=6 lvTech=0 lvBySpeed=3 spd=1.300]
+                    // 这个存档里 TechState.curLevel 一直停在基线 6（科技页已经升到 Lv3，
+                    // miningSpeedScale 也确实涨到 1.30），于是 lvTech 恒为 0。
+                    // 旧判据是 `|lvTech − lvBySpeed| > 1` 才改用倍率：
+                    //   Lv1：差 1 → 不触发 → lv = 0  ← 玩家反馈的「Lv1 没有效果」
+                    //   Lv2：差 2 → 触发   → lv = 2
+                    //   Lv3：差 3 → 触发   → lv = 3
+                    // 也就是说恰好只有第 1 级被吃掉。
+                    // 现在无条件取 max：倍率是「实际生效了几级」，科技页记账是「点了几个」，
+                    // 两边哪个大就以哪个为准 —— 少记（curLevel 不同步）和多记（沙盒改倍率）都不会漏。
+                    lv = lvTech > lvBySpeed ? lvTech : lvBySpeed;
 
                     // ---- 0.9.56：检测「科技 → 升级 → 能量武器伤害」这条无限科技 ----
                     // LDB 是静态数据，扫到一次就缓存 ID / 每级加成 / 基线等级，之后只读 TechState。

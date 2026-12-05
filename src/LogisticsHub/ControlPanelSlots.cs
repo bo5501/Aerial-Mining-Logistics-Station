@@ -6,14 +6,24 @@ using UnityEngine.UI;
 namespace LogisticsHub
 {
     /// <summary>
-    /// 【0.9.61 起】总控面板（星际物流）列表行：把本站的 5 个物品槽扩成 <b>10</b> 个。
+    /// 【0.9.61 起】总控面板（星际物流）列表行：把本站的 5 个物品槽按需扩成
+    /// <b>1~8 行 × 5 列</b>。
     ///
     /// <para>
     /// 原版 <see cref="UIControlPanelStationEntry"/> 只序列化了 5 个
     /// <see cref="UIControlPanelStorageItem"/>（<c>storageItem0..4</c>），
-    /// <c>UpdateItems</c> 里写死按 <c>storage[0..4]</c> 填。本站是 20 格
-    /// （左列 <c>[0,10)</c> 手动配货、右列 <c>[10,20)</c> 自动采矿/吸气），
-    /// 矿 + 气体往往有 6~10 种，5 格根本看不全。
+    /// <c>UpdateItems</c> 里写死按 <c>storage[0..4]</c> 填。本站是 20~40 格
+    /// （左列 <c>[0,10)</c> 手动配货、右列 <c>[10,40)</c> 自动采矿/吸气），
+    /// 矿 + 气体往往有 6~15 种，5 格根本看不全。
+    /// </para>
+    ///
+    /// <para>
+    /// 【0.9.83 动态行数】0.9.61~0.9.82 是固定 2 行 10 格 —— 只有 3 种资源时
+    /// 下面一行空着 4 格，13 种资源时又还差 3 格。现在按<b>这一站实际有货的种类数</b>
+    /// 算行数：<c>rows = ceil(有货种类 / 5)</c>，夹在 <c>[1, 8]</c>。
+    /// 只有 1 行时行高完全等于原版（不加高、不克隆槽位），等于退回原版外观；
+    /// 资源变多/变少时行高、槽位数、后续行的位置都会自动跟着变
+    /// （<see cref="RowExtra"/> 是幂等的，<c>Patch_ControlPanelRowsHeal</c> 每帧对一次）。
     /// </para>
     ///
     /// <para>
@@ -31,7 +41,7 @@ namespace LogisticsHub
     /// </para>
     /// <list type="bullet">
     /// <item><b>行高每帧对一次</b>（幂等）：读档、换绑、原版重算都可能把它改回去；</item>
-    /// <item><b>2 行 × 5 列整块按「这一行的实际矩形」垂直居中</b>：把行的中心换算到格子父空间，
+    /// <item><b>整块按「这一行的实际矩形」垂直居中</b>：把行的中心换算到格子父空间，
     /// 再按格子自己的锚点反算 <c>anchoredPosition</c>，与 pivot / 锚点无关，永远不会探出行外；</item>
     /// <item><b>行尺寸或可用宽度变了就重排</b>：右侧图标组后显示出来时，
     /// 会自动把格子缩到不再压住它们。</item>
@@ -41,27 +51,33 @@ namespace LogisticsHub
     {
         /// <summary>每行 5 格（和原版一致，位置也沿用原版 5 格的位置）。</summary>
         internal const int Columns = 5;
-        internal const int Rows = 2;
-        internal const int Max = Columns * Rows;
+        /// <summary>最少 1 行 —— 就是原版的 5 格，不加高、不克隆。</summary>
+        internal const int MinRows = 1;
+        /// <summary>最多 8 行 40 格，与 <see cref="C.HardMaxItemKinds"/> 对齐。</summary>
+        internal const int MaxRows = 8;
 
         private const float MaxScale = 1.45f;
         private const float MinScale = 0.78f;
 
         private sealed class State
         {
-            public UIControlPanelStorageItem[] Extra;
+            public UIControlPanelStorageItem[] Extra;   // 克隆槽位池（只增不减，多的藏起来）
             public Vector2[] Pos;            // 原版 5 格的原始位置
             public Vector3 Scl = Vector3.one;
             public float RowH0;              // 原版行高（未加高前的真实高度）
             public float RowW0;
-            public int ExtraH;               // 这一行加了多少高度
+            public float SizeDeltaY0;        // 原版 sizeDelta.y（拉伸锚点行靠它反算）
+            public int ExtraH;               // 这一行加了多少高度（按当前行数）
+            public int Rows = MinRows;       // 当前排出来的行数
             public bool Saved;
             public bool Laid;
             public float LastH = -1f;        // 上次排版时的行高
+            public int LastRows = -1;        // 上次排版时的行数
             public bool WaitWidth;           // 上次排版时没拿到右侧边界（可用宽度）
             public int WidthTick;
             public bool Dumped;
             public bool StretchWarned;
+            public bool LayoutKilled;
             public float ColPitch;
         }
 
@@ -79,9 +95,101 @@ namespace LogisticsHub
             return st;
         }
 
+        // ==================== 行数：这一站实际有货的种类数 ====================
+
+        /// <summary>这一站有货（<c>itemId &gt; 0</c>）的卡槽数。</summary>
+        internal static int FilledCount(StationComponent sc)
+        {
+            if (sc == null || sc.storage == null)
+                return 0;
+            int n = 0;
+            for (int i = 0; i < sc.storage.Length; i++)
+                if (sc.storage[i].itemId > 0)
+                    n++;
+            return n;
+        }
+
+        /// <summary>
+        /// 这一站该排几行：<c>ceil(有货种类 / 5)</c>，夹在 <c>[1, min(8, 格数/5)]</c>。
+        /// 站空着也留 1 行（原版外观），不缩成 0 行 —— 0 行会让行高变成 0，整行消失。
+        /// </summary>
+        internal static int RowsFor(StationComponent sc)
+        {
+            if (sc == null || sc.storage == null || sc.storage.Length == 0)
+                return MinRows;
+
+            int n = FilledCount(sc);
+            if (n <= Columns)
+                return MinRows;
+
+            int r = (n + Columns - 1) / Columns;
+            int cap = sc.storage.Length / Columns;
+            if (cap < MinRows) cap = MinRows;
+            if (cap > MaxRows) cap = MaxRows;
+            if (r > cap) r = cap;
+            if (r < MinRows) r = MinRows;
+            return r;
+        }
+
+        /// <summary>从总控面板的行目标反查 <see cref="StationComponent"/>（按实体 <c>stationId</c>）。</summary>
+        internal static StationComponent StationOf(ControlPanelTarget t)
+        {
+            try
+            {
+                if (t.objId <= 0)
+                    return null;
+                if (GameMain.data == null || GameMain.data.galaxy == null)
+                    return null;
+                PlanetData pd = GameMain.data.galaxy.PlanetById(t.astroId);
+                if (pd == null || pd.factory == null)
+                    return null;
+                EntityData[] ep = pd.factory.entityPool;
+                if (ep == null || t.objId >= ep.Length)
+                    return null;
+                int sid = ep[t.objId].stationId;
+                PlanetTransport tr = pd.factory.transport;
+                if (tr == null || tr.stationPool == null)
+                    return null;
+                if (sid <= 0 || sid >= tr.stationPool.Length)
+                    return null;
+                StationComponent sc = tr.stationPool[sid];
+                if (sc == null || sc.id <= 0)
+                    return null;
+                return sc;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // ---- 每帧一次的行数缓存：RowExtra 会被 DetermineEntryVisible 每帧每行调一次 ----
+        private static readonly Dictionary<long, int> RowCache = new Dictionary<long, int>();
+        private static int _cacheFrame = -1;
+
+        private static int CachedRows(ControlPanelTarget t)
+        {
+            int f = Time.frameCount;
+            if (f != _cacheFrame)
+            {
+                RowCache.Clear();
+                _cacheFrame = f;
+            }
+            long key = ((long)t.astroId << 32) | (uint)t.objId;
+            int rows;
+            if (RowCache.TryGetValue(key, out rows))
+                return rows;
+            rows = RowsFor(StationOf(t));
+            RowCache[key] = rows;
+            return rows;
+        }
+
         // ==================== 行高记账（给 UIControlPanelWindow 的补丁用） ====================
 
-        /// <summary>本站这一行要额外加多高（像素）。拿不到就是 0（不加高，退回原版行高）。</summary>
+        /// <summary>
+        /// 本站这一行要额外加多高（像素）。拿不到就是 0（不加高，退回原版行高）。
+        /// 动态：<c>(行数 − 1) × 格子高</c>，行数由这一站有货的种类数决定。
+        /// </summary>
         internal static int RowExtra(UIControlPanelWindow w, ControlPanelTarget t)
         {
             try
@@ -100,7 +208,11 @@ namespace LogisticsHub
                 float slotH = e.storageItem0.rectTransform.sizeDelta.y;
                 if (slotH <= 1f || slotH > 200f)
                     return 0;
-                return Mathf.RoundToInt(slotH);          // 正好多一行
+
+                int rows = CachedRows(t);
+                if (rows <= MinRows)
+                    return 0;
+                return Mathf.RoundToInt(slotH) * (rows - MinRows);
             }
             catch
             {
@@ -136,11 +248,11 @@ namespace LogisticsHub
         // ==================== 槽位准备 / 排版 ====================
 
         /// <summary>
-        /// 返回这一行实际可用的槽位数组（正常是 10 个；克隆失败就退回原版 5 个）。
+        /// 返回这一行实际可用的槽位数组（长度 = 行数 × 5；克隆失败就退回原版 5 个）。
         /// 只对本站调用。每帧都会进来一次（由 <c>UpdateItems</c> 的补丁驱动）。
         /// </summary>
         internal static UIControlPanelStorageItem[] Prepare(
-            UIControlPanelStationEntry e, UIControlPanelStorageItem[] baseSlots)
+            UIControlPanelStationEntry e, UIControlPanelStorageItem[] baseSlots, StationComponent sc)
         {
             if (e == null || baseSlots == null || baseSlots.Length == 0 || baseSlots[0] == null ||
                 baseSlots[0].rectTransform == null)
@@ -159,63 +271,43 @@ namespace LogisticsHub
                     if (e.rectTransform != null)
                     {
                         st.RowW0 = e.rectTransform.sizeDelta.x;
-                        // 行高取「真实高度」：行是顶部 pivot、向下长高的，rect.height 才是它现在多高。
-                        st.RowH0 = e.rectTransform.rect.height;
-                        if (st.RowH0 <= 1f)
-                            st.RowH0 = e.rectTransform.sizeDelta.y;
+                        st.RowH0 = BaseRowH(e);
+                        st.SizeDeltaY0 = e.rectTransform.sizeDelta.y;
                     }
                     st.Saved = true;
                 }
 
-                if (st.Extra == null)
+                int rows = RowsFor(sc);
+                if (rows < MinRows) rows = MinRows;
+                if (rows > MaxRows) rows = MaxRows;
+                int want = rows * Columns;
+                int extraNeed = want - baseSlots.Length;
+                if (extraNeed < 0) extraNeed = 0;
+
+                if (extraNeed > 0)
+                    EnsureExtra(e, st, baseSlots, extraNeed);
+
+                st.Rows = rows;
+                st.ExtraH = Mathf.RoundToInt(SlotH(baseSlots)) * (rows - MinRows);
+
+                // 行数变少时，超出的克隆体要藏起来：它们不在返回数组里，外部不会替我们隐藏。
+                if (st.Extra != null)
                 {
-                    UIControlPanelStorageItem src = baseSlots[0];
-                    Transform parent = src.rectTransform.parent;
-
-                    // 原版这一组槽位是手工摆位的；万一有 LayoutGroup，它会按自己的规则重排，
-                    // 10 个孩子必然溢出。这里只对本站这一行关掉它，位置由下面统一给。
-                    LayoutGroup lg = parent != null ? parent.GetComponent<LayoutGroup>() : null;
-                    if (lg != null && lg.enabled)
+                    for (int i = extraNeed; i < st.Extra.Length; i++)
                     {
-                        lg.enabled = false;
-                        Plugin.Log.LogInfo("总控面板: 物品槽容器带 " + lg.GetType().Name +
-                                           "，已对本站这一行关闭（改用手工 2×5 摆位）");
+                        if (st.Extra[i] == null)
+                            continue;
+                        st.Extra[i].index = -1;
+                        st.Extra[i].SetVisible(false);
                     }
-
-                    int extra = Max - baseSlots.Length;
-                    if (extra > 0)
-                    {
-                        st.Extra = new UIControlPanelStorageItem[extra];
-                        for (int i = 0; i < extra; i++)
-                        {
-                            GameObject go = UnityEngine.Object.Instantiate(src.gameObject, parent);
-                            go.name = "hub-item-" + (baseSlots.Length + i);
-                            var it = go.GetComponent<UIControlPanelStorageItem>();
-                            if (it == null)
-                                continue;
-                            // 克隆体的序列化引用一般已经指向本行，这里再钉一次，避免模板串行。
-                            it.parentEntry = e;
-                            if (it.masterWindow == null)
-                                it.masterWindow = src.masterWindow;
-                            it.index = -1;
-                            it.SetVisible(false);
-                            st.Extra[i] = it;
-                        }
-                    }
-
-                    st.ExtraH = Mathf.RoundToInt(baseSlots[0].rectTransform.sizeDelta.y);
-                    if (st.ExtraH <= 0 || st.ExtraH > 200)
-                        st.ExtraH = Mathf.RoundToInt(baseSlots[0].rectTransform.rect.height);
-                    Plugin.Log.LogInfo("总控面板: 本站条目扩到 " + Max + " 个物品槽（" + Rows +
-                                       " 行 × " + Columns + " 列，行高 +" + st.ExtraH + " px）");
                 }
 
                 // ---- 行高每帧对一次（幂等）：已经是目标值就直接返回 ----
                 ApplyRowHeight(e, st);
 
-                // ---- 排版：首次 / 行高变了 / 上次没拿到可用宽度（右侧图标组还没显示）----
+                // ---- 排版：首次 / 行高变了 / 行数变了 / 上次没拿到可用宽度 ----
                 float rowH = e.rectTransform != null ? e.rectTransform.rect.height : 0f;
-                bool needLayout = !st.Laid || Mathf.Abs(rowH - st.LastH) > 0.5f;
+                bool needLayout = !st.Laid || st.LastRows != rows || Mathf.Abs(rowH - st.LastH) > 0.5f;
                 if (!needLayout && st.WaitWidth)
                 {
                     // 每 20 帧重试一次，拿到右侧边界就重排（否则会一直按原版宽度放大，压住右边图标）
@@ -230,6 +322,7 @@ namespace LogisticsHub
                     Layout(e, st, baseSlots);
                     st.Laid = true;
                     st.LastH = rowH;
+                    st.LastRows = rows;
                 }
 
                 if (!st.Dumped)
@@ -244,21 +337,116 @@ namespace LogisticsHub
                 return baseSlots;
             }
 
-            var all = new List<UIControlPanelStorageItem>(Max);
+            var all = new List<UIControlPanelStorageItem>(st.Rows * Columns);
             for (int i = 0; i < baseSlots.Length; i++)
                 all.Add(baseSlots[i]);
-            if (st.Extra != null)
-                for (int i = 0; i < st.Extra.Length; i++)
-                    all.Add(st.Extra[i]);
+            int n = st.Rows * Columns - baseSlots.Length;
+            for (int i = 0; i < n; i++)
+                all.Add(st.Extra != null && i < st.Extra.Length ? st.Extra[i] : null);
             return all.ToArray();
         }
 
         /// <summary>
-        /// 把 10 个槽位排成 2 行 × 5 列：横向沿用原版 5 格的位置（第 1 行就是原版那 5 列），
-        /// 纵向把「两行整块」放在这一行的**实际矩形**里居中。
+        /// 原版行高。<b>优先读总控面板自己的 <c>objectEntryPrefabHeights</c></b>
+        /// —— 那是建窗口时按 prefab 记下的原始值，永远不受我们加高/还原的影响。
+        /// 直接读实例 <c>rect.height</c> 只有在「第一次 Prepare 时行还没被加高」的前提下才对，
+        /// 而行高现在由 <see cref="RowExtra"/> 提前报给窗口了，那个前提并不成立（会越加越高）。
+        /// </summary>
+        private static float BaseRowH(UIControlPanelStationEntry e)
+        {
+            try
+            {
+                UIControlPanelWindow w = e.masterWindow;
+                if (w != null)
+                {
+                    int[] hts = ControlPanelRows.Heights(w);
+                    int idx = (int)e.target.entryType;
+                    if (hts != null && idx >= 0 && idx < hts.Length && hts[idx] > 1)
+                        return hts[idx];
+                }
+            }
+            catch
+            {
+            }
+
+            if (e.rectTransform == null)
+                return 0f;
+            float h = e.rectTransform.rect.height;
+            if (h <= 1f)
+                h = e.rectTransform.sizeDelta.y;
+            return h;
+        }
+
+        /// <summary>格子原始高度（原版 26 px 左右）。</summary>
+        private static float SlotH(UIControlPanelStorageItem[] baseSlots)
+        {
+            float h = baseSlots[0].rectTransform.sizeDelta.y;
+            if (h <= 1f || h > 200f)
+                h = baseSlots[0].rectTransform.rect.height;
+            if (h <= 1f || h > 200f)
+                h = 26f;
+            return h;
+        }
+
+        /// <summary>
+        /// 按需补克隆槽位。池子只增不减 —— 行数在「3 行 ↔ 2 行」之间来回跳时
+        /// 不会反复 Instantiate / Destroy（那会产生大量 UI 垃圾，也会让布局抖）。
+        /// </summary>
+        private static void EnsureExtra(UIControlPanelStationEntry e, State st,
+                                        UIControlPanelStorageItem[] baseSlots, int need)
+        {
+            if (st.Extra != null && st.Extra.Length >= need)
+                return;
+
+            UIControlPanelStorageItem src = baseSlots[0];
+            Transform parent = src.rectTransform.parent;
+
+            // 原版这一组槽位是手工摆位的；万一有 LayoutGroup，它会按自己的规则重排，
+            // 10 个以上孩子必然溢出。这里只对本站这一行关掉它，位置由 Layout 统一给。
+            if (!st.LayoutKilled && parent != null)
+            {
+                st.LayoutKilled = true;
+                LayoutGroup lg = parent.GetComponent<LayoutGroup>();
+                if (lg != null && lg.enabled)
+                {
+                    lg.enabled = false;
+                    Plugin.Log.LogInfo("总控面板: 物品槽容器带 " + lg.GetType().Name +
+                                       "，已对本站这一行关闭（改用手工摆位）");
+                }
+            }
+
+            int old = st.Extra != null ? st.Extra.Length : 0;
+            var arr = new UIControlPanelStorageItem[need];
+            if (old > 0)
+                Array.Copy(st.Extra, arr, old);
+
+            for (int i = old; i < need; i++)
+            {
+                GameObject go = UnityEngine.Object.Instantiate(src.gameObject, parent);
+                go.name = "hub-item-" + (baseSlots.Length + i);
+                var it = go.GetComponent<UIControlPanelStorageItem>();
+                if (it == null)
+                    continue;
+                // 克隆体的序列化引用一般已经指向本行，这里再钉一次，避免模板串行。
+                it.parentEntry = e;
+                if (it.masterWindow == null)
+                    it.masterWindow = src.masterWindow;
+                it.index = -1;
+                it.SetVisible(false);
+                arr[i] = it;
+            }
+
+            st.Extra = arr;
+            Plugin.Log.LogInfo("总控面板: 本站条目槽位池扩到 " + need + " 个克隆件（+ 原版 " +
+                               baseSlots.Length + " 格）");
+        }
+
+        /// <summary>
+        /// 把 <c>rows × 5</c> 个槽位排成网格：横向沿用原版 5 格的位置（第 1 行就是原版那 5 列），
+        /// 纵向把「整块」放在这一行的**实际矩形**里居中。
         ///
         /// <para>
-        /// 关键点：行的 pivot 是顶部，加高 40 px 之后行中心会往下走 20 px；格子的锚点又可能是
+        /// 关键点：行的 pivot 是顶部，加高之后行中心会往下走；格子的锚点又可能是
         /// 行中心 / 行左上，各不相同。所以这里不再假设任何 pivot，而是：
         /// ① 把行的中心点换算到格子父空间；② 用格子自己的锚点算出「锚点参考点」在父空间的位置；
         /// ③ <c>anchoredPosition = 目标点 − 锚点参考点</c>。这样不管锚点/pivot 怎么设都摆得准。
@@ -276,6 +464,9 @@ namespace LogisticsHub
             if (prt == null)
                 return;
 
+            int rows = st.Rows < MinRows ? MinRows : st.Rows;
+            int count = rows * Columns;
+
             float slotW = rt0.rect.width;
             float slotH = rt0.rect.height;
             if (slotW <= 1f || slotW > 200f) slotW = 26f;
@@ -291,9 +482,25 @@ namespace LogisticsHub
             }
             float blockW = (Columns - 1) * pitch + slotW;
 
+            // 【0.9.83】只有 1 行时不做任何缩放 / 重排 —— 完全退回原版那 5 格的位置与大小。
+            // 否则 sH 会算出 (行高−6)/格子高 ≈ 2.0，被 MaxScale 夹到 1.45，
+            // 本来「只有 3 种资源」的站反而把格子放大 45%，比原版还突兀。
+            if (rows <= MinRows)
+            {
+                for (int k = 0; k < baseSlots.Length; k++)
+                {
+                    if (baseSlots[k] == null || baseSlots[k].rectTransform == null)
+                        continue;
+                    baseSlots[k].rectTransform.localScale = st.Scl;
+                    baseSlots[k].rectTransform.anchoredPosition = st.Pos[k];
+                }
+                st.ColPitch = pitch;
+                return;
+            }
+
             // ---- 缩放：纵向受「这一行的实际高度」限制，横向受「到右侧图标组为止的宽度」限制 ----
             float rowH = e.rectTransform != null ? e.rectTransform.rect.height : (st.RowH0 + st.ExtraH);
-            float sH = rowH > 1f ? (rowH - 6f) / (Rows * slotH) : 1f;
+            float sH = rowH > 1f ? (rowH - 6f) / (rows * slotH) : 1f;
             float sW = blockW > 1f ? AvailableWidth(e, rt0, st.Pos[0].x) / blockW : 0f;
             st.WaitWidth = sW <= 0.1f;
             if (st.WaitWidth)
@@ -307,11 +514,13 @@ namespace LogisticsHub
             float rowPitch = slotH * s + gap;
             float centerY = RowCenterY(e, prt);              // 行中心在「格子父空间」的 y
 
-            for (int k = 0; k < Max; k++)
+            for (int k = 0; k < count; k++)
             {
                 UIControlPanelStorageItem it = k < baseSlots.Length
                     ? baseSlots[k]
-                    : (st.Extra != null ? st.Extra[k - baseSlots.Length] : null);
+                    : (st.Extra != null && k - baseSlots.Length < st.Extra.Length
+                        ? st.Extra[k - baseSlots.Length]
+                        : null);
                 if (it == null || it.rectTransform == null)
                     continue;
 
@@ -323,7 +532,8 @@ namespace LogisticsHub
                 float ay = rt.anchorMin.y == rt.anchorMax.y ? rt.anchorMin.y : 0.5f;
                 float refY = (ay - prt.pivot.y) * prt.rect.height;
 
-                float localY = centerY + (row == 0 ? 0.5f : -0.5f) * rowPitch;
+                // 整块以行中心对称排：第 0 行在上、第 rows-1 行在下
+                float localY = centerY + ((rows - 1) * 0.5f - row) * rowPitch;
                 float px = col < st.Pos.Length ? st.Pos[col].x : st.Pos[0].x + col * pitch;
 
                 rt.localScale = st.Scl * s;
@@ -390,24 +600,30 @@ namespace LogisticsHub
         }
 
         /// <summary>
-        /// 把这一行的 RectTransform 加高，并把「原来正好和行一样高」的子节点一起拉高。
-        /// 幂等：高度已经是目标值就直接返回（子节点是同一次操作里改的，不用再走一遍）。
+        /// 把这一行的 RectTransform 调到 <c>原版行高 + ExtraH</c>，并把「原来正好和行一样高」的
+        /// 子节点一起拉高。幂等：高度已经是目标值就直接返回。
+        /// <para>
+        /// 【0.9.83】<c>ExtraH</c> 现在会变（1 行 → 0、3 行 → 两行高），所以「子节点识别基准」
+        /// 从「原始行高」改成「改之前的当前行高」—— 否则行数缩回去时，已经被拉高的背景
+        /// 认不出来，会一直停在 2 行高。
+        /// </para>
         /// </summary>
         private static void ApplyRowHeight(UIControlPanelStationEntry e, State st)
         {
-            if (e == null || e.rectTransform == null || st.ExtraH <= 0)
+            if (e == null || e.rectTransform == null || st.RowH0 <= 1f)
                 return;
 
             RectTransform rr = e.rectTransform;
             bool stretchedY = rr.anchorMin.y != rr.anchorMax.y;
-            float h0 = st.RowH0 > 1f ? st.RowH0 : rr.rect.height;
+            float h0 = st.RowH0;
             float h1 = h0 + st.ExtraH;
 
+            float cur = rr.sizeDelta.y;
             float target = stretchedY
-                ? rr.sizeDelta.y - st.ExtraH          // 纵向拉伸锚点：高度 = 父高 − sizeDelta，加高要减小它
+                ? st.SizeDeltaY0 - st.ExtraH      // 纵向拉伸锚点：高度 = 父高 − sizeDelta
                 : h1;
-            if (Mathf.Abs(rr.sizeDelta.y - target) <= 0.5f)
-                return;                               // 已经对
+            if (Mathf.Abs(cur - target) <= 0.5f)
+                return;                                 // 已经对
 
             if (stretchedY && !st.StretchWarned)
             {
@@ -419,14 +635,14 @@ namespace LogisticsHub
             rr.sizeDelta = new Vector2(rr.sizeDelta.x, target);
 
             // 行背景 / 高亮框这类「本来和整行一样高」的节点：跟着拉高，否则加高后背景只有半行。
-            // 用「高度≈原行高」来认，不碰图标、文字这些小块。
+            // 用「高度≈改之前的行高」来认，不碰图标、文字这些小块。
             int n = rr.childCount;
             for (int i = 0; i < n; i++)
             {
                 var c = rr.GetChild(i) as RectTransform;
                 if (c == null)
                     continue;
-                if (Mathf.Abs(c.sizeDelta.y - h0) > 1.5f)
+                if (Mathf.Abs(c.sizeDelta.y - cur) > 1.5f)
                     continue;
                 if (c.anchorMin.y != c.anchorMax.y)
                     continue;                      // 已经是拉伸锚点，会自动跟着变高
@@ -457,16 +673,17 @@ namespace LogisticsHub
                     }
                     st.Laid = false;
                     st.LastH = -1f;
+                    st.LastRows = -1;
                 }
 
                 if (e.rectTransform != null && st.RowH0 > 1f)
                 {
                     RectTransform rr = e.rectTransform;
                     bool stretchedY = rr.anchorMin.y != rr.anchorMax.y;
-                    float target = stretchedY ? rr.sizeDelta.y + st.ExtraH : st.RowH0;
+                    float target = stretchedY ? st.SizeDeltaY0 : st.RowH0;
+                    float h1 = rr.sizeDelta.y;
                     if (Mathf.Abs(rr.sizeDelta.y - target) > 0.5f)
                     {
-                        float h1 = rr.sizeDelta.y;
                         rr.sizeDelta = new Vector2(rr.sizeDelta.x, target);
                         int n = rr.childCount;
                         for (int i = 0; i < n; i++)
@@ -481,6 +698,8 @@ namespace LogisticsHub
                     }
                 }
 
+                st.ExtraH = 0;
+                st.Rows = MinRows;
                 if (st.Extra != null)
                     for (int i = 0; i < st.Extra.Length; i++)
                         if (st.Extra[i] != null)
@@ -522,7 +741,8 @@ namespace LogisticsHub
                   .Append(" anchor=").Append(rt0.anchorMin).Append("~").Append(rt0.anchorMax)
                   .Append(" pos=").Append(st.Pos.Length > 0 ? st.Pos[0].ToString() : "n/a")
                   .Append(" | 行高0=").Append(st.RowH0.ToString("0.#"))
-                  .Append(" +").Append(st.ExtraH);
+                  .Append(" +").Append(st.ExtraH)
+                  .Append(" 行数=").Append(st.Rows);
                 Plugin.Log.LogInfo(sb.ToString());
             }
             catch

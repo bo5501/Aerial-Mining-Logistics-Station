@@ -51,8 +51,9 @@ namespace LogisticsHub
         /// <summary>
         /// 资源表最多画几行。
         /// 【0.9.59】10 → 9：底部的第 10 行位置腾给「地爆天星」按钮（24 px 高，
-        /// 509.5 ~ 533.5，仍在 540 的列高内）。矿脉种类 + 气体种类超过 9 时，
-        /// 多余的部分由表下方的 <see cref="_hint"/> 用「另 N 种未列出」兜底。
+        /// 509.5 ~ 533.5，仍在 540 的列高内）。
+        /// 【0.9.81】超过 9 种不再截断：改成滚轮翻页（见 <see cref="HandleOreScroll"/>），
+        /// 表头「资源」写成「资源 1-9/13」提示还能往下滚。
         /// </summary>
         private const int MaxRows = 9;
         private const float ListTop = 271f;      // 资源表首行
@@ -179,6 +180,36 @@ namespace LogisticsHub
         private OreRow[] _rows;
         private int _stationId = -1;
         private float _next;
+
+        // ---- 0.9.81 资源表滚轮翻页 ----
+        //
+        // 资源表只画 9 行（MaxRows），第 10 行位置让给了「地爆天星」按钮，
+        // 所以星球资源超过 9 种时以前只能靠 `_hint` 写一句「另 N 种未列出」，
+        // 玩家看不到那几种的储量/库存（0.9.80 加长右列之后，13 种资源的星球
+        // 会有 4 种查不到明细）。这里改成滚轮翻页：
+        //   `_oreTop` = 首行在「矿脉 → 气体」这张总表里的下标，
+        //   表头「资源」一格动态写成 `资源 1-9/13`，滚到底就变 `资源 5-13/13`。
+        /// <summary>资源表首行在总表里的下标（0 = 第一页）。</summary>
+        private int _oreTop;
+        /// <summary>上一帧的总行数（矿脉 + 气体），滚轮只在它 &gt; 9 时才接管。</summary>
+        private int _oreTotal;
+        /// <summary>资源表区域的矩形（不含「地爆天星」按钮），用来判定鼠标是不是在表上。</summary>
+        private RectTransform _oreZone;
+        /// <summary>表头「资源」那一格 —— 滚动时改写成「资源 1-9/13」。</summary>
+        private Text _hName;
+        /// <summary>滚轮节流：GetAxis 是平滑量，不节流会一次翻好几页。</summary>
+        private float _scrollNext;
+        /// <summary>UI canvas 的相机（Overlay 模式为 null），判定鼠标位置时要用。</summary>
+        private Camera _oreCam;
+        private bool _oreCamReady;
+        /// <summary>第一次真的翻页时打一行日志，方便实机确认滚轮通路是否通。</summary>
+        private bool _oreScrollLogged;
+        /// <summary>UIScrollZone 登记自愈的重试节流与次数（见 <see cref="EnsureScrollZone"/>）。</summary>
+        private float _zoneNext;
+        private int _zoneTries;
+        /// <summary>资源表当前是否需要翻页（= 总行数 &gt; 9）。只有需要时才让 scroll zone 吃掉滚轮，
+        /// 否则「滚了没反应、镜头也不动」比原来的「滚了就缩放」更难受。</summary>
+        private bool _zoneOn = true;
 
         // ---- 0.9.59 地爆天星按钮 ----
         private Button _purgeBtn;
@@ -684,7 +715,11 @@ namespace LogisticsHub
             thi.sprite = White();
             thi.color = HeaderBg;
             thi.raycastTarget = false;
-            Label(th, "h-name", CNameX, 0f, CNameW, 24f, 16, TextFaint, TextAnchor.MiddleLeft).text = "资源";
+            // 【0.9.81】「资源」这一格改成动态文本：资源多于 9 行时写「资源 1-9/13」，
+            // 玩家一眼知道还能往下滚。字号 15 是为了「资源 10-13/13」（约 102 px）
+            // 也能装进 112 px 的列宽，不挤到「储量」。
+            _hName = Label(th, "h-name", CNameX, 0f, CNameW, 24f, 15, TextFaint, TextAnchor.MiddleLeft);
+            _hName.text = "资源";
             Label(th, "h-amt", CAmtX, 0f, CAmtW, 24f, 16, TextFaint, TextAnchor.MiddleRight).text = "储量";
             Label(th, "h-area", CAreaX, 0f, CAreaW, 24f, 16, TextFaint, TextAnchor.MiddleRight).text = "处";
             Label(th, "h-stock", CStockX, 0f, CStockW, 24f, 16, TextFaint, TextAnchor.MiddleRight).text = "库存";
@@ -692,6 +727,25 @@ namespace LogisticsHub
             _rows = new OreRow[MaxRows];
             for (int i = 0; i < MaxRows; i++)
                 _rows[i] = BuildRow(i, Pad, ListTop + i * RowPitch, iw);
+
+            // 资源表热区：覆盖表头（246，高 24）和 9 行（271 ~ 509.5），**不含**下面的
+            // 「地爆天星」按钮 —— 热区要是有 Graphic 就会挡住按钮点击，所以这里只建一个空
+            // RectTransform，用 RectTransformUtility 做点判定，不参与渲染/射线。
+            // 把表头也算进去：玩家看到「资源 1-9/13」时鼠标往往停在表头上。
+            _oreZone = Node(_root, "ore-zone", Pad, 246f, iw, 24f + MaxRows * RowPitch);
+            _oreCamReady = false;
+
+            // 【0.9.82】关键：挂上原版的 <see cref="UIScrollZone"/>，否则滚轮翻页的同时
+            // 镜头也在缩放。原理在 `VFInput.OnUpdate`：
+            // <code>
+            // VFInput.inScrollView = UIScrollZone.inScroll;      // 鼠标是否在某个 scroll zone 里
+            // VFInput.mouseWheel  = !VFInput.inScrollView ? VFInput.mouseWheel : 0f;
+            // </code>
+            // 相机读的是 <c>VFInput.mouseWheel</c>，被清零就不会缩放；而
+            // <c>VFInput.inScrollMouseWheel</c> 保留原始值。原版 UIComboBox 的下拉列表
+            // 用的就是这一套（它是 prefab 里挂的，所以源码里搜不到 AddComponent）。
+            // 我们自己读的是 <c>Input.GetAxis</c>，不受清零影响，翻页照常。
+            _oreZone.gameObject.AddComponent<UIScrollZone>();
 
             // ---- 0.9.59 地爆天星按钮 ----
             // 位置：资源表第 10 行（MaxRows 已改成 9，所以 271 + 9×26.5 = 509.5），
@@ -889,6 +943,10 @@ namespace LogisticsHub
             // powerText / stateText 重写成「断电 / 无法充电」，节流写就会看到 4 Hz 闪烁。
             PowerRow(sc);
 
+            // 【0.9.81】滚轮翻页要**每帧**读（滚轮事件没有回调，只在 GetAxis 里出现一两帧），
+            // 不能挂在下面 0.25 s 的节流里。
+            HandleOreScroll();
+
             // 按钮回调在两次 Refresh 之间触发，所以「当前站」要留一份引用。
             _sc = sc;
             _fac = sw.factory;
@@ -896,6 +954,7 @@ namespace LogisticsHub
             if (_stationId != id)
             {
                 _stationId = id;
+                _oreTop = 0;                    // 换站：资源表回到第一页
                 Refresh(true);
                 return;
             }
@@ -903,6 +962,244 @@ namespace LogisticsHub
                 return;
             _next = Time.unscaledTime + 0.25f;
             Refresh(false);
+        }
+
+        /// <summary>
+        /// 【0.9.81】资源表滚轮翻页。
+        ///
+        /// <para>
+        /// 只画 9 行是列高 540 px 的硬限制（第 10 行位置给了「地爆天星」按钮），
+        /// 所以资源多于 9 种时用滚轮翻页，而不是把明细直接丢掉。
+        /// </para>
+        ///
+        /// <para>
+        /// 三个实现细节：
+        /// <list type="bullet">
+        /// <item>用 <c>Input.GetAxis("Mouse Wheel")</c>（DSP 自己的轴名，见原版
+        /// <c>CombineKey</c>），不用 <c>IScrollHandler</c> —— 游戏没装
+        /// <c>GraphicRaycaster</c>，EventSystem 根本不派发滚轮事件。</item>
+        /// <item>节流 0.09 s：GetAxis 是平滑量，按住滚轮时会连续几十帧返回同一个值，
+        /// 不节流一次能翻十几页。</item>
+        /// <item>只在鼠标落在资源表矩形内时响应。窗口别的区域（卡槽列表、
+        /// 「地爆天星」按钮）本来就没有滚动行为，但让它们翻这张表会很怪。</item>
+        /// </list>
+        /// </para>
+        /// </summary>
+        private void HandleOreScroll()
+        {
+            if (_oreZone == null || _oreTotal <= MaxRows)
+                return;
+
+            float wheel;
+            try
+            {
+                wheel = Input.GetAxis("Mouse Wheel");
+            }
+            catch
+            {
+                return;                          // 轴不存在（改了 InputManager）：静默停用
+            }
+            if (Mathf.Abs(wheel) < 0.05f)
+                return;
+            if (!InOreZone())
+                return;
+            EnsureScrollZone();                  // 让原版相机知道这块区域要吃掉滚轮
+            if (Time.unscaledTime < _scrollNext)
+                return;
+            _scrollNext = Time.unscaledTime + 0.09f;
+
+            // 向上滚（正）= 看更靠前的资源，和所有列表的直觉一致。
+            // 按住 Shift 一次翻一页（资源多的星球最多 40 种，一行一行滚太慢）。
+            int step = wheel > 0f ? -1 : 1;
+            if (ShiftDown())
+                step *= MaxRows;
+            int top = Mathf.Clamp(_oreTop + step, 0, Mathf.Max(0, _oreTotal - MaxRows));
+            if (top == _oreTop)
+                return;
+            _oreTop = top;
+            if (!_oreScrollLogged)
+            {
+                _oreScrollLogged = true;
+                Plugin.Log.LogInfo("资源表滚轮: 已启用（共 " + _oreTotal + " 行，每页 " + MaxRows +
+                                   " 行，当前第 " + (_oreTop + 1) + " 行起）" +
+                                   (ShiftDown() ? "　按住 Shift 可整页翻" : ""));
+            }
+            Refresh(false);                      // 绕开 0.25 s 节流：滚动要跟手
+        }
+
+        /// <summary>是否按住 Shift（整页翻）。</summary>
+        private static bool ShiftDown()
+        {
+            try
+            {
+                return Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>鼠标是否落在资源表（表头 + 9 行）的矩形内。</summary>
+        private bool InOreZone()
+        {
+            try
+            {
+                if (!_oreCamReady)
+                {
+                    Canvas c = _root != null ? _root.GetComponentInParent<Canvas>() : null;
+                    if (c == null)
+                        return false;            // 还没挂到 canvas 下：不缓存，下一帧再解析
+                    _oreCamReady = true;
+                    // Overlay 模式必须传 null，Camera 模式必须传 worldCamera，
+                    // 传错的话 RectangleContainsScreenPoint 恒返回 false。
+                    // 用 rootCanvas：嵌套 canvas 自己的 worldCamera 常常是 null，
+                    // 真正带相机的是根 canvas（DSP 是 ScreenSpaceCamera 模式）。
+                    Canvas root = c.rootCanvas != null ? c.rootCanvas : c;
+                    if (root.renderMode != RenderMode.ScreenSpaceOverlay)
+                        _oreCam = root.worldCamera != null ? root.worldCamera : c.worldCamera;
+                }
+                return RectTransformUtility.RectangleContainsScreenPoint(
+                    _oreZone, Input.mousePosition, _oreCam);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 按「资源表是否需要翻页」开关 scroll zone。
+        ///
+        /// <para>
+        /// 不需要翻页时（资源 ≤ 9 种）必须把它关掉：<see cref="UIScrollZone"/> 会把
+        /// <c>VFInput.mouseWheel</c> 清零，那样鼠标停在资源表上滚轮既翻不了页、
+        /// 镜头也不缩放 —— 比原来的「滚了就缩放」更像 bug。
+        /// </para>
+        /// </summary>
+        private void SyncScrollZone(bool on)
+        {
+            if (_oreZone == null || _zoneOn == on)
+                return;
+            _zoneOn = on;
+            _zoneTries = 0;
+            _zoneNext = 0f;
+            UIScrollZone z = _oreZone.GetComponent<UIScrollZone>();
+            if (z == null)
+                return;
+            try { z.enabled = on; }
+            catch { }
+        }
+
+        /// <summary>
+        /// 【0.9.82】<see cref="UIScrollZone"/> 的登记自愈。
+        ///
+        /// <para>
+        /// 它只在 <c>OnEnable</c> 里登记一次，而那次要求
+        /// <c>GetComponentInParent&lt;Canvas&gt;().worldCamera != null</c>。面板是在
+        /// <c>UIStationWindow</c> 开窗那一帧建的，万一那时 canvas 链还没接好，
+        /// 组件就永久处于「没登记」状态 —— 表现正是玩家报的「滚轮翻页时镜头也在缩放」。
+        /// </para>
+        ///
+        /// <para>
+        /// 反查方式：鼠标明明落在这块矩形里（<see cref="InOreZone"/> 为 true），
+        /// 原版却说 <c>UIScrollZone.inScroll == false</c>，那就是没登记。
+        /// 重新 <c>enabled = false/true</c> 触发一次 OnEnable 即可。
+        /// 最多试 4 次（每秒一次），避免两者判定口径不同时每帧抖动。
+        /// </para>
+        /// </summary>
+        private void EnsureScrollZone()
+        {
+            if (_oreZone == null || !_zoneOn)
+                return;
+            UIScrollZone z = _oreZone.GetComponent<UIScrollZone>();
+            if (z == null)
+            {
+                try { z = _oreZone.gameObject.AddComponent<UIScrollZone>(); }
+                catch { }
+            }
+            if (UIScrollZone.inScroll)
+                return;                          // 已生效
+            if (_zoneTries >= 4 || Time.unscaledTime < _zoneNext)
+                return;
+            _zoneNext = Time.unscaledTime + 1f;
+            _zoneTries++;
+
+            // 第一步：重新启用一次，让 OnEnable 重跑（那时 canvas 多半已经接好了）。
+            if (z != null)
+            {
+                try
+                {
+                    z.enabled = false;
+                    z.enabled = true;
+                }
+                catch { }
+            }
+            if (UIScrollZone.inScroll)
+            {
+                Plugin.Log.LogInfo("资源表滚轮: scroll zone 已登记（第 " + _zoneTries +
+                                   " 次重试成功），镜头不会再跟着滚轮缩放");
+                return;
+            }
+
+            // 第二步：OnEnable 里 `componentInParent.worldCamera == null` 会直接 return，
+            // 那种情况重试多少次都没用。直接往它的静态表里补一条（用它自己判定用的同一个相机）。
+            if (RegisterScrollZoneByReflect(_oreZone, _oreCam) && UIScrollZone.inScroll)
+                Plugin.Log.LogInfo("资源表滚轮: 用反射补登记 scroll zone（原版 OnEnable 没拿到相机）");
+        }
+
+        /// <summary>
+        /// 直接往 <see cref="UIScrollZone"/> 的私有静态登记表 <c>allScrollTrans</c> 里补一条。
+        ///
+        /// <para>
+        /// 为什么要绕这一下：它的 <c>OnEnable</c> 是
+        /// <code>
+        /// this.cam = GetComponentInParent&lt;Canvas&gt;().worldCamera;
+        /// if (trans == null || cam == null) return;      // ← 这里直接放弃，且再也不重试
+        /// </code>
+        /// 面板是在开窗那一帧建的，如果当时父链上的 canvas 还没把 worldCamera 设好，
+        /// 这个组件就永久失效 —— 表现就是「翻页正常，但镜头也跟着缩放」。
+        /// </para>
+        /// </summary>
+        private static bool RegisterScrollZoneByReflect(RectTransform rt, Camera cam)
+        {
+            try
+            {
+                Type t = typeof(UIScrollZone);
+                Type zoneT = t.GetNestedType("Zone", BindingFlags.Public | BindingFlags.NonPublic);
+                if (zoneT == null)
+                    return false;
+                FieldInfo fTrans = zoneT.GetField("trans");
+                FieldInfo fCam = zoneT.GetField("cam");
+                if (fTrans == null || fCam == null)
+                    return false;
+
+                FieldInfo fList = t.GetField("allScrollTrans",
+                                             BindingFlags.Static | BindingFlags.NonPublic);
+                if (fList == null)
+                    return false;
+                System.Collections.IList list = fList.GetValue(null) as System.Collections.IList;
+                if (list == null)
+                {
+                    Type listT = typeof(List<>).MakeGenericType(zoneT);
+                    list = (System.Collections.IList)Activator.CreateInstance(listT);
+                    fList.SetValue(null, list);
+                }
+
+                for (int i = 0; i < list.Count; i++)
+                    if (fTrans.GetValue(list[i]) as RectTransform == rt)
+                        return true;             // 已经在表里
+
+                object zone = Activator.CreateInstance(zoneT);   // struct 装箱
+                fTrans.SetValue(zone, rt);
+                fCam.SetValue(zone, cam);
+                list.Add(zone);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
@@ -1341,7 +1638,12 @@ namespace LogisticsHub
                 else
                     _sumL.text = kinds + " 种 · 储量 " + StationDrill.Short(stats.Total) +
                                  (stats.OceanItem > 0 ? " ＋海洋" : "");
-                _sumR.text = "自动" + autoUsed + "/" + (C.MaxItemKinds - C.AutoSlotStart) +
+                // 【0.9.80】分母用**实际**右列格数：资源种类超过默认 10 种时右列会被加长，
+                // 写死 C.MaxItemKinds - AutoSlotStart 会显示成「12/10」。
+                int autoSlots = sc.storage != null
+                    ? Mathf.Max(0, sc.storage.Length - C.AutoSlotStart)
+                    : 0;
+                _sumR.text = "自动" + autoUsed + "/" + autoSlots +
                              " · 每格" + StationDrill.Short(MiningTech.AutoSlotCap(capExtra));
 
                 // 【0.9.54】右列清单要包含塔顶吸进来的气体。
@@ -1351,16 +1653,43 @@ namespace LogisticsHub
                 // 这里也看不到，玩家实测的结论就是「自动加格子了，但没有结果」。
                 // 气体行排在矿后面：储量列写「大气」、处列写「—」，库存列照常显示站内数量。
                 List<int> gases = StationGas.AutoGasItems(sc, planet);
-                int oreShown = stats != null
-                    ? Mathf.Min(stats.Items.Count, Mathf.Max(0, MaxRows - gases.Count))
-                    : 0;
-                int shown = oreShown + gases.Count;
+                int oreCount = stats != null ? stats.Items.Count : 0;
+                int total = oreCount + gases.Count;
 
-                bool any = shown > 0;
+                // 【0.9.81】改成「矿 → 气体」一张总表 + 首行下标 `_oreTop`，
+                // 资源多于 9 种时由滚轮翻页（见 HandleOreScroll）。
+                // 以前是「气体优先占满行数、矿被截断」，滚起来会很别扭：
+                // 气体在最后几行，滚到底反而先看到气体。现在顺序固定为矿在前、气体在后。
+                int maxTop = Mathf.Max(0, total - MaxRows);
+                if (_oreTop > maxTop) _oreTop = maxTop;   // 资源变少 / 采空：别停在空页
+                if (_oreTop < 0) _oreTop = 0;
+                _oreTotal = total;
+                SyncScrollZone(total > MaxRows);          // 只在真能翻页时才吃掉相机滚轮
+
+                // 表头「资源」动态写成页码：13 种时是「资源 1-9/13」，滚到底「资源 5-13/13」。
+                // 有溢出时颜色提到 Accent，玩家才看得出这张表还能滚。
+                if (_hName != null)
+                {
+                    if (total > MaxRows)
+                    {
+                        _hName.text = "资源 " + (_oreTop + 1) + "-" +
+                                      Mathf.Min(_oreTop + MaxRows, total) + "/" + total;
+                        _hName.color = Accent;
+                    }
+                    else
+                    {
+                        _hName.text = "资源";
+                        _hName.color = TextFaint;
+                    }
+                }
+
+                int shown = Mathf.Min(total, MaxRows);
+                bool any = total > 0;
                 for (int i = 0; i < _rows.Length; i++)
                 {
                     OreRow row = _rows[i];
-                    if (i >= shown)
+                    int idx = _oreTop + i;
+                    if (i >= shown || idx >= total)
                     {
                         if (row.Root.gameObject.activeSelf)
                             row.Root.gameObject.SetActive(false);
@@ -1369,8 +1698,8 @@ namespace LogisticsHub
                     if (!row.Root.gameObject.activeSelf)
                         row.Root.gameObject.SetActive(true);
 
-                    bool isGas = i >= oreShown;
-                    int itemId = isGas ? gases[i - oreShown] : stats.Items[i];
+                    bool isGas = idx >= oreCount;
+                    int itemId = isGas ? gases[idx - oreCount] : stats.Items[idx];
                     ItemProto proto = LDB.items.Select(itemId);
                     if (row.Icon != null)
                         SetOreIcon(row, proto, itemId);

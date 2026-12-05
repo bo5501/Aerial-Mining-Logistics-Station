@@ -33,10 +33,36 @@ namespace LogisticsHub
         private static readonly Dictionary<long, float> _strength = new Dictionary<long, float>();
         private static readonly Dictionary<long, float> _acc = new Dictionary<long, float>();
         private static readonly Dictionary<long, float> _fillAcc = new Dictionary<long, float>();
+        /// <summary>海洋格兜底的节流计时器（3 s 一轮，见 <see cref="EnsureOceanSlot"/>）。</summary>
+        private static readonly Dictionary<long, float> _oceanAcc = new Dictionary<long, float>();
         /// <summary>自动矿格容量的刷新计时器（1 s 一轮，独立于首次配货）。</summary>
         private static readonly Dictionary<long, float> _capAcc = new Dictionary<long, float>();
         /// <summary>每个站上一次写进去的自动格容量，用来判断「要不要打日志 / 要不要重写」。</summary>
         private static readonly Dictionary<long, int> _capNow = new Dictionary<long, int>();
+        /// <summary>【0.9.80】每个站上一次「已配上有货的自动格数」，只在数字变了才打日志。</summary>
+        private static readonly Dictionary<long, int> _fillPlaced = new Dictionary<long, int>();
+        /// <summary>
+        /// 【0.9.86】本站卡槽的「内容签名」（物品 id + 本地/星际供需逻辑，**不含库存数量**）。
+        ///
+        /// <para>
+        /// 为什么需要：原版 <c>PlanetTransport.SetStationStorage</c> 每次改供需都会调
+        /// <c>GalacticTransport.RefreshTraffic()</c> 重建远程配对表，而本 mod 的
+        /// <see cref="AutoFill"/> / <see cref="EnsureOceanSlot"/> / <c>StationGas.Store</c> /
+        /// <c>StationMiner.Store</c> 都是**直接写** <c>storage[i]</c> 的，一条都没通知物流系统。
+        /// </para>
+        /// <para>
+        /// 后果就是玩家报的「**先放物流塔、后放采矿站 → 塔不来取货**」：
+        /// 塔建好时 <c>AddStationComponent</c> 重建过一次配对表，那时本站还不存在；
+        /// 本站建好时又会重建一次，但 <see cref="AutoFill"/> 要等通电后 0.5 s 才配货，
+        /// 那一刻 20 格全是空的 → 一对都配不上；等配货真的写进去了，
+        /// **配对表再没人重建**，塔那边的 <c>remotePairs</c> 里根本没有本站。
+        /// 反过来「先放采矿站、后放塔」就正常 —— 建塔本身会重建一次，那时货已经配好了。
+        /// </para>
+        /// <para>
+        /// 这层是兜底：每帧比一次签名，变了就请求重建。O(格数)，可忽略。
+        /// </para>
+        /// </summary>
+        private static readonly Dictionary<long, long> _slotSig = new Dictionary<long, long>();
         /// <summary>地热充能的余数累加器 —— 每帧的功率×dt 远小于 1 J 之外，不累加会全被截断成 0。</summary>
         private static readonly Dictionary<long, double> _geoAcc = new Dictionary<long, double>();
         private static bool _failed;
@@ -60,6 +86,13 @@ namespace LogisticsHub
             // 上限被调小时（30 → 12 GJ）把溢出的电量截回去，避免 energy > energyMax。
             if (sc.energy > sc.energyMax)
                 sc.energy = sc.energyMax;
+
+            // 【0.9.77】装星环时，energyMax 一改，翘曲器上限就可能对不上：
+            // 它的 StationComponent.Init 后置补丁按「建站那一刻的 energyMax」把 warperMaxCount
+            // 定成 50 或 0，之后我们再改 energyMax 它不会跟着恢复。
+            // 判成 0 的后果很硬：站里放不进翘曲器（needs[5] 恒为需求、传送带也喂不进去），
+            // 跨星系彻底不派船。这里每帧补一次，只补不削。
+            OrbitalRingCompat.EnsureWarpers(sc);
         }
 
         /// <summary>每帧调用（在 StationMiner.Tick 之前，采矿要用这里的发电/强度结果）。</summary>
@@ -79,6 +112,11 @@ namespace LogisticsHub
                 // 多个行星的站可以同时存在。原来这段「换行星就 Clear()」在全星系驱动下
                 // 会被每帧反复触发（A→B→A），缓存全部失效、还互相踩键。
                 long key = StationKey.Of(factory, sc.entityId);
+
+                // ---- 0a) 【0.9.86】卡槽内容变了就重建远程配对 ----
+                // 必须放在「配货 / 吸气 / 采矿」之前：本帧末尾写进去的格子，
+                // 下一帧这里就能发现，下一帧的 GalacticTransport.GameTick 重建完就生效。
+                SyncSlotSignature(sc, key);
 
                 // ---- 0) 能量池上限已由开头的 EnsureEnergyAcc() 对齐（与钻孔开关无关）----
 
@@ -169,7 +207,7 @@ namespace LogisticsHub
                     if (facc >= 0.5f)
                     {
                         facc = 0f;
-                        if (AutoFill(factory, sc))
+                        if (AutoFill(factory, sc, key))
                             _filled[key] = true;
                     }
                     _fillAcc[key] = facc;
@@ -195,6 +233,20 @@ namespace LogisticsHub
                             _fillAcc[key] = macc;
                     }
                 }
+
+                // ---- 3b) 海洋格兜底（3 s 一轮）----
+                // AutoFill / MigrateAutoSlots 都是「一座站只跑一次」的一次性动作：
+                //   · 站是在装星环之前配好货的 → 那时熔岩星还是 -1，配不出海洋格；
+                //   · 右列当时被矿占满 → AutoFill 直接 return false，永远不会再补。
+                // 两种情况都会表现成「海洋抽不到」。这里做一条与那两条解耦的慢速兜底：
+                // 只要右列还有空槽，就把海洋资源补进去（绝不覆盖已有物品）。
+                EnsureOceanSlot(factory, sc, key, dt);
+
+                // ---- 3c) 发货诊断（20 s 一轮，每站最多 3 条）----
+                // 「站里有货、别处有需求，却一单都派不出去」时把关键数字打出来：
+                // 原版派单要同时满足「配对表里有这一对」「本站有空闲运输机/货船」「电量过线」，
+                // 少任何一条都表现成「不发货」，光看面板看不出来。
+                LogShipping(sc, key, dt);
             }
             catch (System.Exception e)
             {
@@ -214,9 +266,14 @@ namespace LogisticsHub
             Prune(_strength, entityId);
             Prune(_acc, entityId);
             Prune(_fillAcc, entityId);
+            Prune(_oceanAcc, entityId);
             Prune(_capAcc, entityId);
             Prune(_capNow, entityId);
+            Prune(_fillPlaced, entityId);
+            Prune(_slotSig, entityId);
             Prune(_geoAcc, entityId);
+            Prune(_diagAcc, entityId);
+            Prune(_diagN, entityId);
             StationNuclear.Forget(entityId);
             StationPower.Forget(entityId);
         }
@@ -235,6 +292,157 @@ namespace LogisticsHub
         }
 
         private static readonly List<long> _tmpKeys = new List<long>(8);
+
+        /// <summary>【0.9.88】发货诊断的节流计时 / 已报次数。</summary>
+        private static readonly Dictionary<long, float> _diagAcc = new Dictionary<long, float>();
+        private static readonly Dictionary<long, int> _diagN = new Dictionary<long, int>();
+
+        /// <summary>
+        /// 【0.9.88】「有货却发不出去」的诊断。原版派单要同时满足三件事：
+        ///
+        /// <list type="number">
+        /// <item>配对表里有「本站供货 → 对方需求」这一对（<c>localPairs</c> / <c>remotePairs</c>）；</item>
+        /// <item>本站还有空闲运输机 / 货船（<c>idleDroneCount</c> / <c>idleShipCount</c>，
+        ///       都是玩家把「物流运输机 / 物流运输船」放进站里才有的）；</item>
+        /// <item>站内电量过线（无人机 &gt; 0.8 MJ、货船 &gt; 6 MJ）。</item>
+        /// </list>
+        ///
+        /// 少任何一条，面板上看起来都只是「不发货」，看不出是哪一条。所以这里在
+        /// 「供给格里有货、但三条里有一条不满足」时打一行诊断（20 s 一轮、每站最多 3 条，
+        /// 不会刷屏）。星环把星际站踢出行星内配对那个坑就靠这行暴露。
+        /// </summary>
+        private static void LogShipping(StationComponent sc, long key, float dt)
+        {
+            if (sc == null || sc.storage == null)
+                return;
+
+            float acc;
+            _diagAcc.TryGetValue(key, out acc);
+            acc += dt;
+            if (acc < 20f)
+            {
+                _diagAcc[key] = acc;
+                return;
+            }
+            _diagAcc[key] = 0f;
+
+            int reported;
+            _diagN.TryGetValue(key, out reported);
+            if (reported >= 3)
+                return;
+
+            StationStore[] st = sc.storage;
+            int supply = 0, stocked = 0;
+            for (int i = 0; i < st.Length; i++)
+            {
+                if (st[i].itemId <= 0)
+                    continue;
+                if (st[i].localLogic != ELogisticStorage.Supply &&
+                    st[i].remoteLogic != ELogisticStorage.Supply)
+                    continue;
+                supply++;
+                if (st[i].count > 0)
+                    stocked++;
+            }
+            if (stocked <= 0)
+                return;                                  // 还没货：不用报
+
+            int local = sc.localPairCount;
+            int remote = sc.remotePairTotalCount;
+            int drones = sc.idleDroneCount + sc.workDroneCount;
+            int ships = sc.idleShipCount + sc.workShipCount;
+
+            bool noPair = local <= 0 && remote <= 0;
+            bool noCarrier = drones <= 0 && ships <= 0;
+            bool noEnergy = sc.energy < 6000000L;
+            // 只在「肯定发不出去」的两种状态下报，避免正常运转时刷噪声：
+            //   · 一张配对表里都没有本站 —— 谁来都不会派单（星环那个坑就是这个形态）；
+            //   · 电量连货船起飞的 6 MJ 都不到 —— 原版 DetermineDispatch 直接跳过。
+            // 没有运输机/货船只是「本站自己不发」，对方仍可能派船来取，所以只写进日志不触发。
+            if (!noPair && !noEnergy)
+                return;
+
+            var sb = new StringBuilder(220);
+            sb.Append("发货诊断: 站 id=").Append(sc.id)
+              .Append(" 供给格 ").Append(supply).Append("（有货 ").Append(stocked).Append("）")
+              .Append(" · 行星内配对 ").Append(local)
+              .Append(" · 星际配对 ").Append(remote)
+              .Append(" · 运输机 ").Append(drones).Append("/").Append(sc.workDroneDatas != null ? sc.workDroneDatas.Length : 0)
+              .Append(" · 货船 ").Append(ships).Append("/").Append(sc.workShipDatas != null ? sc.workShipDatas.Length : 0)
+              .Append(" · 电量 ").Append((sc.energy / 1e6).ToString("0.#")).Append(" MJ");
+            if (noPair)
+                sb.Append("　→ 没有任何配对：确认塔那边设的是「需求」（同星球用行星内需求，跨星球用星际需求）；" +
+                          "装了星环时还要确认本站没被它的 RematchLocalPairs 补丁排除");
+            if (noCarrier)
+                sb.Append("　→ 站里没有运输机/货船：把「物流运输机 / 物流运输船」放进站内卡槽，或用面板底部的 + 按钮补");
+            if (noEnergy)
+                sb.Append("　→ 电量不够起飞（无人机要 0.8 MJ、货船要 6 MJ）：接电网 / 补氘棒 / 给地热热点");
+            _diagN[key] = reported + 1;
+            Plugin.Log.LogWarning(sb.ToString());
+        }
+
+        /// <summary>
+        /// 本站卡槽的「内容签名」：只看 <c>itemId</c> 与两路供需逻辑，**不看库存数量** ——
+        /// 数量每帧都在变，带上它等于每帧重建一次配对表。
+        /// </summary>
+        private static long SlotSignature(StationComponent sc)
+        {
+            StationStore[] st = sc != null ? sc.storage : null;
+            if (st == null)
+                return 0L;
+            long sig;
+            unchecked
+            {
+                sig = 1469598103L;
+                for (int i = 0; i < st.Length; i++)
+                {
+                    sig = sig * 31L + st[i].itemId;
+                    sig = sig * 31L + (long)st[i].remoteLogic;
+                    sig = sig * 31L + (long)st[i].localLogic;
+                }
+            }
+            return sig;
+        }
+
+        /// <summary>
+        /// 每帧比对一次签名：内容变了（自动配货写进新矿种、大气占格、别的路径改供需）
+        /// 就请求重建远程配对表，否则「先建塔后建站」时塔永远看不到本站的货源。
+        /// 第一次见到这个站只记基线，不触发重建（建站本身已经重建过一次）。
+        /// </summary>
+        private static void SyncSlotSignature(StationComponent sc, long key)
+        {
+            long sig = SlotSignature(sc);
+            long prev;
+            if (!_slotSig.TryGetValue(key, out prev))
+            {
+                _slotSig[key] = sig;
+                return;
+            }
+            if (prev == sig)
+                return;
+
+            _slotSig[key] = sig;
+
+            // 同一帧里已经有人请求过（卡槽加长 / 海洋格补配 / 面板改供需）就不再重复请求：
+            // RefreshTraffic 是全星系 O(站数²×格数²) 的重算，一次就够。
+            // 但「行星内」那张表一定要补 —— 它是按行星单独重算的，很便宜，
+            // 而且别人请求重建时未必带上 <see cref="StationSlots.RequestLocal"/>。
+            if (!StationSlots.RebuildPending)
+                StationSlots.RequestRebuild("本站卡槽内容变化（站 id=" + sc.id +
+                                            "）—— 自动配货 / 大气占格 / 新矿种，不重建的话塔那边匹配不到货源");
+            StationSlots.RequestLocal(sc.planetId);
+        }
+
+        /// <summary>
+        /// 【0.9.86】写完卡槽后调用：请求重建 + **同步签名基线**。
+        /// 同步基线是为了避免「本帧显式请求 + 下一帧签名兜底」各触发一次重建。
+        /// </summary>
+        private static void MarkSlotsChanged(StationComponent sc, long key, string why)
+        {
+            StationSlots.RequestRebuild(why);
+            StationSlots.RequestLocal(sc.planetId);
+            _slotSig[key] = SlotSignature(sc);
+        }
 
         /// <summary>
         /// 这个站现在能不能工作（电网通电 或 地热自供电）。
@@ -491,41 +699,106 @@ namespace LogisticsHub
         // ==================== 自动配货 ====================
 
         /// <summary>
-        /// 本星球的**海洋资源**物品 id（水 / 硫酸），没有海洋返回 0。
+        /// 本星球的**海洋资源**物品 id（水 / 硫酸 / 星环的岩浆），没有可抽取的海洋返回 0。
         ///
         /// 原版抽水站不是矿机的一种矿脉：它是 <c>EMinerType.Water</c>，产物直接取
         /// <c>planet.waterItemId</c>（见 MinerComponent 里 Water 分支）。
         /// 底座「打洞取本星球物资」当然应该把海洋也算一份 —— 之前只扫 veinPool，
         /// 水星球上 20 个卡槽里永远不会有水。
+        ///
+        /// <para>
+        /// 【0.9.53】<c>waterItemId</c> 的取值口径（原版反编译核对过）：
+        ///   · <c>&gt; 0</c> —— 可抽取的液体：水 1000、硫酸 1001、星环的甲烷 6205、
+        ///     星环的黑海盐滩原油 1007、星环的岩浆 6251；
+        ///   · <c>-1</c> —— **熔岩海**（<c>UIPlanetDetail</c> 显示「熔岩」，
+        ///     <c>PlanetModelingManager</c> 把 <c>-waterItemId</c> 当海洋球体下标用）。
+        ///     原版语义是「只有一层岩浆外观，没有能抽的液体」——
+        ///     <c>MinerComponent</c> 的 Water 分支也是 <c>if (productId &gt; 0)</c> 才产出。
+        ///   · <c>-2</c> —— **冰海**（显示「冰」），同理抽不出东西。
+        /// </para>
+        /// <para>
+        /// 星环把熔岩主题（<c>theme.ID == 9</c>）的 <c>WaterItemId</c> 换成了它的岩浆（6251），
+        /// 所以**新生成的**熔岩星 <c>waterItemId</c> 就是 6251，走第一个分支即可。
+        /// 但老存档、以及没装 GalacticScale 时的老星球仍是 <c>-1</c>（它的
+        /// <c>GameData.Import</c> 纠正补丁只挂在 GalacticScale 兼容块里），
+        /// 那时必须补一条映射，否则熔岩星永远配不出海洋格 —— 就是玩家说的「岩浆海抽不到」。
+        /// </para>
         /// </summary>
         public static int OceanItem(PlanetFactory factory)
         {
             if (!C.EnableOceanMining || factory == null)
                 return 0;
             PlanetData pd = factory.planet;
-            return pd != null && pd.waterItemId > 0 ? pd.waterItemId : 0;
+            if (pd == null)
+                return 0;
+
+            int id = pd.waterItemId;
+            if (id > 0)
+                return id;
+
+            // 熔岩海 + 装了星环：按星环的岩浆算（它自己也是这么定义熔岩海的）
+            if (id == -1 && OrbitalRingCompat.HasMagma)
+            {
+                NoteOcean(pd, OrbitalRingCompat.MagmaItemId,
+                          "熔岩海 → 星环的岩浆（原版 waterItemId=-1 没有可抽的液体，装了星环才按岩浆算）");
+                return OrbitalRingCompat.MagmaItemId;
+            }
+
+            NoteOcean(pd, 0, id == -2 ? "冰海（原版也没有可抽的液体）" : "熔岩海（未装星环，原版不可抽取）");
+            return 0;                             // -2 = 冰海 / 0 = 无海洋
         }
 
+        /// <summary>每个星球只打一次「海洋判定结论」，出问题时一眼能看到是哪种情况。</summary>
+        private static void NoteOcean(PlanetData pd, int item, string why)
+        {
+            int pid = pd != null ? pd.id : 0;
+            if (!_oceanLogged.Add(pid))
+                return;
+            Plugin.Log.LogInfo("海洋判定: 星球 id=" + pid + " waterItemId=" + (pd != null ? pd.waterItemId : 0) +
+                               " → " + (item > 0 ? ItemNameOf(item) + "（可抽）" : "不配海洋格") + "　" + why);
+        }
+
+        private static readonly HashSet<int> _oceanLogged = new HashSet<int>();
+
         /// <summary>
-        /// 通电后把本星球矿物按储量降序配进**右列**卡槽（<c>[AutoSlotStart, MaxItemKinds)</c>，
-        /// 从 10 格起，每格 50 万）。
+        /// 通电后把本星球矿物按储量降序配进**右列**卡槽
+        /// （<c>[AutoSlotStart, storage.Length)</c>，默认 10 格，资源多时自动加长，每格 50 万）。
         ///
         /// 0.8.0 起卡槽分两列语义（用户要求）：
         ///   左列 <c>[0, 10)</c> —— 玩家自己配货，本模块**绝不触碰**；
-        ///   右列 <c>[10, 20)</c> —— 自动扫描本星球矿物填入，专供「采矿 + 存储」。
+        ///   右列 <c>[10, ...)</c> —— 自动扫描本星球矿物填入，专供「采矿 + 存储」。
         /// 所以「已配货」的判定只看右列：玩家往左列放过东西，不该阻止自动填充。
         /// 写法对齐 StationComponent.Init 里 isCollector 分支填 collectionIds 的方式。
+        ///
+        /// 【0.9.80】右列不再固定 10 格：进来先按本星球资源种类把 storage 加长
+        /// （见 <see cref="AutoSlotsFor"/>），并且**配不完就一直重试**（返回 false），
+        /// 直到每一种资源都有卡槽为止 —— 否则没有卡槽的那几种矿永远采不出来。
         /// </summary>
-        private static bool AutoFill(PlanetFactory factory, StationComponent sc)
+        private static bool AutoFill(PlanetFactory factory, StationComponent sc, long key)
         {
             StationStore[] st = sc.storage;
             if (st == null || st.Length == 0)
                 return false;
 
             int from = Mathf.Clamp(C.AutoSlotStart, 0, st.Length);
+            if (st.Length - from <= 0)
+                return false;                     // 卡槽没扩到 20（老存档）：不自动填
+
+            List<int> items = PlanetVeins(factory);
+            if (items.Count == 0)
+                return false;                     // 本星球没矿脉：留空，等玩家手动配
+
+            // 【0.9.80】先按「本星球资源种类」把右列加长到刚好装下（只长不缩，硬上限 30 格）。
+            // 以前死守 10 格：资源超过 10 种的星球会有几种永远没有卡槽，
+            // StationMiner.Store 找不到空槽 → MineMixed 把整轮采矿掐掉 ——
+            // 玩家看到的就是「这颗星球完全不采矿」（实测：12 种的星球）。
+            int need = C.AutoSlotStart + AutoSlotsFor(factory, items.Count);
+            if (StationSlots.EnsureCapacity(sc, need))
+                st = sc.storage;                  // 换了新数组，旧引用作废
+
             int slots = st.Length - from;
             if (slots <= 0)
-                return false;                     // 卡槽没扩到 20（老存档）：不自动填
+                return false;
 
             // 【0.9.53】不再要求「右列全空」：塔顶大气可能先自动占了预留格，
             // 这时矿照样要补进剩下的空格（以前这里一看到右列有货就整体放弃，
@@ -537,23 +810,38 @@ namespace LogisticsHub
             if (free <= 0)
                 return false;                     // 右列满了：没地方放，等玩家腾格子
 
-            List<int> items = PlanetVeins(factory);
-            if (items.Count == 0)
-                return false;                     // 本星球没矿脉：留空，等玩家手动配
-
             int extra = GameMain.history != null ? GameMain.history.remoteStationExtraStorage : 0;
             // 右列：容量跟「矿物利用」等级走（2 万起，每级 +3 万，封顶 50 万）；见 MiningTech.AutoSlotCap。
             // 左列是玩家手动配货区，仍按原版满容量，不受科技限制。
             MiningTech.Refresh(Time.unscaledTime);        // 首次配货可能早于 SyncAutoCap 的 1 s 节流
             int cap = MiningTech.AutoSlotCap(extra);
             int full = C.MaxItemCount + extra;
+
+            // 【0.9.80】先排除「右列里已经有」的物品。
+            // 以前 AutoFill 只跑一次、右列全空，直接 items[0..n-1] 铺下去就行；
+            // 现在会重试（见 return），前面几种已经有卡槽了，再铺一遍会让同一种矿占两格。
+            List<int> todo = null;
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (HasColumn(st, from, items[i]))
+                    continue;
+                if (todo == null)
+                    todo = new List<int>(items.Count);
+                todo.Add(items[i]);
+            }
+
+            int occupied = 0;
+            for (int i = from; i < st.Length; i++)
+                if (st[i].itemId != 0)
+                    occupied++;
+
             // 【0.9.53】给大气留几格：本站塔顶会吸本行星的气体（创世之书下普通行星也有），
-            // 气体自动占右列。这里先按「本行星几种气体」预留，免得矿把 10 格一次占满。
+            // 气体自动占右列。这里先按「本行星几种气体」预留，免得矿把格子一次占满。
             int reserve = StationGas.ReserveSlots(factory, sc, slots);
             int budget = Mathf.Max(0, free - reserve);
-            int n = Mathf.Min(items.Count, budget);
+            int n = todo != null ? Mathf.Min(todo.Count, budget) : 0;
             if (n <= 0)
-                return false;                     // 剩下的空格全留给气体：矿物不再抢
+                return todo == null;              // 全都配好了 → 收工；还有没配的 → 等空槽
 
             // 只往**空格**里放：气体可能已经先占了预留格，所以绝不清空/覆盖已有卡槽。
             // 本地点对点喂给传送带、星际靠运输机出货：两路都设成「供应」，
@@ -566,10 +854,16 @@ namespace LogisticsHub
             {
                 if (st[i].itemId != 0)
                     continue;                     // 气体已占的格子跳过
-                st[i] = new StationStore(items[placed], 0, 0, 0, 0, cap,
+                st[i] = new StationStore(todo[placed], 0, 0, 0, 0, cap,
                                          ELogisticStorage.Supply, rem);
                 placed++;
             }
+            // 【0.9.86】新配上的格子必须让物流系统重建一次配对表。
+            // 这就是「先放物流塔、后放采矿站 → 塔不来取货」的根因：
+            // 塔建好时配对表里没有本站，本站建好那次重建又赶在配货之前（那时 20 格全空）。
+            if (placed > 0)
+                MarkSlotsChanged(sc, key, "自动配货新增 " + placed + " 格（站 id=" + sc.id + "）");
+
             // 剩下的空格只补容量（max 是 0 时 UI 会显示成满格），不动物品
             for (int i = from; i < st.Length; i++)
                 if (st[i].max <= 0)
@@ -579,25 +873,75 @@ namespace LogisticsHub
                 if (st[i].max <= 0)
                     st[i].max = full;
 
-            var sb = new StringBuilder(160);
-            int ocean = OceanItem(factory);
-            int oil = OilItem(factory);
-            sb.Append("钻孔已启动: 本星球资源 ").Append(items.Count).Append(" 种 → 自动填充右列 ")
-              .Append(placed).Append(" 格: ");
-            for (int i = 0; i < placed; i++)
+            // 只在「这一轮真的多配上了几格」时打日志：AutoFill 现在会一直重试到
+            // 所有资源都有卡槽为止（见 return），每 0.5 s 打一遍会把日志刷爆。
+            int nowUsed = occupied + placed;
+            int prevPlaced;
+            _fillPlaced.TryGetValue(key, out prevPlaced);
+            if (nowUsed != prevPlaced)
             {
-                ItemProto ip = LDB.items.Select(items[i]);
-                if (i > 0) sb.Append(" · ");
-                sb.Append(ip != null ? ip.name : ("#" + items[i]));
-                if (ocean > 0 && items[i] == ocean) sb.Append("（海洋·无限）");
-                else if (oil > 0 && items[i] == oil) sb.Append("（油渗）");
+                _fillPlaced[key] = nowUsed;
+                var sb = new StringBuilder(160);
+                int ocean = OceanItem(factory);
+                int oil = OilItem(factory);
+                sb.Append("钻孔已启动: 本星球资源 ").Append(items.Count).Append(" 种 → 自动填充右列 ")
+                  .Append(nowUsed).Append("/").Append(slots).Append(" 格: ");
+                int shownNames = 0;
+                for (int i = from; i < st.Length && shownNames < nowUsed; i++)
+                {
+                    if (st[i].itemId <= 0)
+                        continue;
+                    ItemProto ip = LDB.items.Select(st[i].itemId);
+                    if (shownNames > 0) sb.Append(" · ");
+                    sb.Append(ip != null ? ip.name : ("#" + st[i].itemId));
+                    if (ocean > 0 && st[i].itemId == ocean) sb.Append("（海洋·无限）");
+                    else if (oil > 0 && st[i].itemId == oil) sb.Append("（油渗）");
+                    shownNames++;
+                }
+                sb.Append("　| 每格 ").Append(cap)
+                  .Append("；左列 1~").Append(from).Append(" 格留给玩家手动配货");
+                if (reserve > 0)
+                    sb.Append("；右列另留 ").Append(reserve).Append(" 格给塔顶大气（自动占位）");
+                if (slots > C.AutoSlotsDefault)
+                    sb.Append("；本星球资源 ").Append(items.Count)
+                      .Append(" 种 > 默认 ").Append(C.AutoSlotsDefault)
+                      .Append(" 格，右列已加长到 ").Append(slots).Append(" 格");
+                Plugin.Log.LogInfo(sb.ToString());
             }
-            sb.Append("　| 每格 ").Append(cap)
-              .Append("；左列 1~").Append(from).Append(" 格留给玩家手动配货");
-            if (reserve > 0)
-                sb.Append("；右列另留 ").Append(reserve).Append(" 格给塔顶大气（自动占位）");
-            Plugin.Log.LogInfo(sb.ToString());
-            return true;
+
+            // 只有「所有资源都拿到卡槽」才算配完。没配完就保持 false，0.5 s 后再来一轮
+            // （下一轮若容量不够会继续加长，直到硬上限）。以前这里恒返回 true，
+            // 于是「装不下的那几种」被永久放弃 —— 也就是玩家说的「这颗星球采不出矿」。
+            return placed >= (todo != null ? todo.Count : 0);
+        }
+
+        /// <summary>
+        /// 【0.9.80】本星球需要几格**自动矿格**。
+        ///
+        /// 口径 = 矿脉/海洋/原油种类（<paramref name="oreKinds"/>，来自 <see cref="PlanetVeins"/>）
+        /// + 大气气体种类（<see cref="StationGas.Kinds"/>，塔顶会吸进右列）。
+        /// 夹在 <c>[AutoSlotsDefault, MaxAutoSlots]</c>：
+        ///   · 资源少的星球维持 10 格，站体大小、存档体积都不变；
+        ///   · 资源多的（星环 / 创世之书下 12 种很常见）按需加长，最多 30 格。
+        ///
+        /// 为什么要 + 气体：<see cref="AutoFill"/> 会先扣掉 <c>StationGas.ReserveSlots</c>
+        /// 给气体留的格数，只加长矿的部分的话气体一来又把矿挤出去，白忙。
+        /// 重叠（同一物品既是海洋又是气体，例如甲烷星）会多算一格，无所谓 ——
+        /// 多一个空格比少一个格（那种资源直接采不出来）便宜得多。
+        /// </summary>
+        private static int AutoSlotsFor(PlanetFactory factory, int oreKinds)
+        {
+            int gas = 0;
+            try
+            {
+                if (C.EnableGasCollect && Plugin.GasCollectSpeed > 0f && factory != null)
+                    gas = StationGas.Kinds(factory.planet);
+            }
+            catch
+            {
+                gas = 0;
+            }
+            return Mathf.Clamp(oreKinds + gas, C.AutoSlotsDefault, C.MaxAutoSlots);
         }
 
         /// <summary>
@@ -671,6 +1015,74 @@ namespace LogisticsHub
                 }
             }
             return false;
+        }
+
+        /// <summary>
+        /// 【0.9.53】海洋格慢速兜底：右列没有海洋资源格、又还有空槽，就补一格。
+        ///
+        /// 为什么需要它：<see cref="AutoFill"/> 和 <see cref="MigrateAutoSlots"/> 都是
+        /// 「一座站只跑一次」的一次性动作（<c>_filled</c> / <c>_migrated</c>），而海洋资源
+        /// 的判定依赖 <c>planet.waterItemId</c> —— 这个值会因为「后装星环」而变化
+        /// （熔岩星从 -1 变成它的岩浆 6251），也会因为「右列当时被矿占满」而错过。
+        /// 一次性动作一旦错过就再也不会补，玩家看到的就是「海洋抽不到」。
+        ///
+        /// 三条约束，都是照 <see cref="AutoFill"/> 的口径：
+        ///   · 只动右列 <c>[AutoSlotStart, MaxItemKinds)</c>，左列是玩家的手配区；
+        ///   · 只写 <c>itemId == 0</c> 的空槽，**绝不覆盖**已有物品 / 已有库存；
+        ///   · 3 s 一轮，且已经有该物品的卡槽（含玩家自己放左列的）就什么都不做。
+        /// </summary>
+        private static void EnsureOceanSlot(PlanetFactory factory, StationComponent sc, long key, float dt)
+        {
+            int ocean = OceanItem(factory);
+            if (ocean <= 0)
+                return;
+            StationStore[] st = sc.storage;
+            if (st == null || st.Length == 0)
+                return;
+            if (HasColumn(st, 0, ocean))
+                return;                           // 已经有了（左列玩家手放的也算）
+
+            float acc;
+            _oceanAcc.TryGetValue(key, out acc);
+            acc += dt;
+            if (acc < 3f)
+            {
+                _oceanAcc[key] = acc;
+                return;
+            }
+            _oceanAcc[key] = 0f;
+
+            int from = Mathf.Clamp(C.AutoSlotStart, 0, st.Length);
+            int extra = GameMain.history != null ? GameMain.history.remoteStationExtraStorage : 0;
+            int cap = MiningTech.AutoSlotCap(extra);
+            ELogisticStorage rem = sc.isStellar ? ELogisticStorage.Supply : ELogisticStorage.None;
+
+            for (int i = from; i < st.Length; i++)
+            {
+                if (st[i].itemId != 0)
+                    continue;
+                st[i] = new StationStore(ocean, 0, 0, 0, 0, cap, ELogisticStorage.Supply, rem);
+                Plugin.Log.LogInfo("海洋格补配: 站 id=" + sc.id + " 第 " + (i + 1) + " 格 ← " +
+                                   ItemNameOf(ocean) + "（本星球海洋资源；waterItemId=" +
+                                   (factory.planet != null ? factory.planet.waterItemId : 0) + "）");
+                // 新格子在远程配对表里还不存在，必须让物流重建一次，否则这一格永远不参与派单
+                MarkSlotsChanged(sc, key, "海洋格补配（站 id=" + sc.id + "）");
+                return;
+            }
+        }
+
+        /// <summary>物品名（拿不到 proto 就退回 #id）。</summary>
+        private static string ItemNameOf(int itemId)
+        {
+            try
+            {
+                ItemProto p = LDB.items.Select(itemId);
+                return p != null ? p.name : ("#" + itemId);
+            }
+            catch
+            {
+                return "#" + itemId;
+            }
         }
 
         /// <summary>

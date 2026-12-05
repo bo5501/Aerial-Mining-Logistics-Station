@@ -1,5 +1,8 @@
 is_global = true
 build_property.RootNamespace = LogisticsHub
-build_property.ProjectDir = D:\PY程序\超大型物流站-MOD\src\LogisticsHub\
+build_property.ProjectDir = G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\
 build_property.EnableComHosting = 
 build_property.EnableGeneratedComInterfaceComImportInterop = 
+build_property.CsWinRTUseWindowsUIXamlProjections = false
+build_property.EffectiveAnalysisLevelStyle = 
+build_property.EnableCodeStyleSeverity = 

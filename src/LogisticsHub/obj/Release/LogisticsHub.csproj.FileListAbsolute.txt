@@ -7,3 +7,12 @@ D:\PY程序\超大型物流站-MOD\src\LogisticsHub\obj\Release\LogisticsHub.Ass
 D:\PY程序\超大型物流站-MOD\src\LogisticsHub\obj\Release\LogisticsHub.csproj.CoreCompileInputs.cache
 D:\PY程序\超大型物流站-MOD\src\LogisticsHub\obj\Release\DSPLogisticsHub.dll
 D:\PY程序\超大型物流站-MOD\src\LogisticsHub\obj\Release\DSPLogisticsHub.pdb
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\bin\Release\DSPLogisticsHub.dll
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\bin\Release\DSPLogisticsHub.pdb
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\LogisticsHub.csproj.AssemblyReference.cache
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\LogisticsHub.GeneratedMSBuildEditorConfig.editorconfig
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\LogisticsHub.AssemblyInfoInputs.cache
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\LogisticsHub.AssemblyInfo.cs
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\LogisticsHub.csproj.CoreCompileInputs.cache
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\DSPLogisticsHub.dll
+G:\py脚本\空中采矿机物流运输站-MOD\Aerial-Mining-Logistics-Station-main\src\LogisticsHub\obj\Release\DSPLogisticsHub.pdb

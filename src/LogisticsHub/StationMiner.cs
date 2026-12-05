@@ -44,6 +44,22 @@ namespace LogisticsHub
         private static readonly Dictionary<long, float> _limLog = new Dictionary<long, float>();
         /// <summary>上一周期一个都没取到（仓储满 / 矿挖空）：按原版待机处理，不扣采矿电。</summary>
         private static readonly Dictionary<long, bool> _idle = new Dictionary<long, bool>();
+        /// <summary>【0.9.80】已经报过「某种矿没卡槽」的站（实体号），每站只报一次。</summary>
+        private static readonly HashSet<int> _noSlot = new HashSet<int>();
+
+        /// <summary>物品名（拿不到 proto 就退回 #id），只用于诊断日志。</summary>
+        private static string ItemNameOf(int itemId)
+        {
+            try
+            {
+                ItemProto p = LDB.items.Select(itemId);
+                return p != null ? p.name : ("#" + itemId);
+            }
+            catch
+            {
+                return "#" + itemId;
+            }
+        }
 
         /// <summary>每帧调用；内部按 C.MinePeriod 逐站节流。</summary>
         public static void Tick(PlanetFactory factory, StationComponent sc, Vector3 pos, float dt)
@@ -344,16 +360,22 @@ namespace LogisticsHub
             acc -= take;
             _powerAcc[key] = acc;
 
-            long have = sc.energy;
+            // 【0.9.88】给物流留一条底线：采矿最多把电池吃到 C.LogiEnergyFloor（20 MJ）。
+            // 原版派单硬卡能量 —— InternalTickLocal 要 energy > 800 000 才起飞无人机，
+            // DetermineDispatch 要 energy > 6 000 000 才派货船。以前这里允许吃到 0，
+            // 于是「采得慢」变成「一格货都运不出去」（日志里的「电池只剩 0 MJ」）。
+            long have = sc.energy - C.LogiEnergyFloor;
+            if (have < 0)
+                have = 0;
             float ratio;
             if (have >= take)
             {
-                sc.energy = have - take;
+                sc.energy -= take;
                 ratio = 1f;
             }
             else
             {
-                sc.energy = 0;
+                sc.energy -= have;
                 ratio = take > 0 ? (float)((double)have / take) : 0f;
             }
             _supply[key] = ratio;
@@ -373,7 +395,8 @@ namespace LogisticsHub
             Plugin.Log.LogWarning("采矿供电不足: 站 id=" + sc.id +
                                   " 需要 " + MiningPowerMw(sc.entityId, StationKey.Planet(key)).ToString("0.#") + " MW（" +
                                   MachineCount() + " 台），电池只剩 " +
-                                  (sc.energy / 1e6).ToString("0.#") + " MJ → 按 " +
+                                  (sc.energy / 1e6).ToString("0.#") + " MJ（其中 " +
+                                  (C.LogiEnergyFloor / 1e6).ToString("0.#") + " MJ 留给物流，采矿不动它）→ 按 " +
                                   (ratio * 100f).ToString("0") + "% 限速出矿；" +
                                   "接通电网（上限 120 MW）、补氘棒或给地热热点才能跑满");
         }
@@ -408,9 +431,32 @@ namespace LogisticsHub
             VeinData[] pool = factory.veinPool;
             var seen = new HashSet<int>();
             int kinds = 0;
+
+            // 【0.9.80】种类上限跟着**实际卡槽数**走，不再写死 10。
+            // 右列会被 StationDrill.AutoFill 按星球资源种类加长（10 → 最多 30），
+            // 写死 10 会让第 11 种之后的矿连「算进 perKind」的机会都没有。
+            int autoSlots = sc.storage != null
+                ? Mathf.Max(1, sc.storage.Length - C.AutoSlotStart)
+                : 1;
+
+            // 【0.9.84】统计种类时**不再**用 `kinds < autoSlots` 截断。
+            //
+            // 实机日志（0.9.83，星环 10 种资源的星球）：
+            //   钻孔已启动: 本星球资源 10 种 → 自动填充右列 10/10 格: 岩浆 · 硫磺矿 · 钛矿 ·
+            //   铁矿 · 硅石 · 石矿 · 深层熔岩 · 铜矿 · 铀矿 · 辉银矿
+            // 格子全配上了，但「深层熔岩」「辉银矿」库存一直是 0（面板写「—」）。
+            //
+            // 根因就是这里的两个循环口径不一致：
+            //   · 第一个循环（统计 perKind 的除数）被 `kinds < autoSlots` 卡在 10 种；
+            //   · 第二个循环（真正产出）遍历整个 list，不卡种类数。
+            // list 里除了这 10 种矿，还有「岩浆」海洋 + 其它矿脉，实际参与分配的是 12~13 种，
+            // 而 perKind = cap / 10 是按 10 份算的 → 前面几种把 cap 吃光，
+            // 排在 list 末尾的深层熔岩 / 辉银矿 / 海洋一滴都分不到。
+            //
+            // 现在统计全部有效种类（与产出循环同口径），perKind 按真实份数算，每种都能分到。
             if (list != null)
             {
-                for (int k = 0; k < list.Count && kinds < 10; k++)
+                for (int k = 0; k < list.Count; k++)
                 {
                     int vi = list[k];
                     if (vi <= 0 || vi >= pool.Length)
@@ -420,7 +466,10 @@ namespace LogisticsHub
                         continue;
                     if (v.amount <= 0 && !Infinite)
                         continue;
-                    if (seen.Add(v.productId))
+                    // 只统计「站里真有这个卡槽」的种类：AutoFill 会把全星球的种类都配上格，
+                    // 但右列格数有上限（10~30），多出来的种类 Store 会失败、不产出 ——
+                    // 把它们算进除数只会白稀释 perKind（10 格却按 20 份分）。
+                    if (seen.Add(v.productId) && HasSlot(sc, v.productId))
                         kinds++;
                 }
                 seen.Clear();
@@ -432,7 +481,12 @@ namespace LogisticsHub
             if (totalKinds == 0)
                 return 0;
 
-            int perKind = Mathf.Max(1, Mathf.CeilToInt((float)cap / totalKinds));
+            // 【0.9.84】perKind 用**整除**（原 ceil）：ceil 会让前几种各多拿 1 个，
+            // 累积起来刚好把 cap 吃光，排在 list 末尾的那几种（星环的深层熔岩 / 辉银矿、
+            // 以及最后单独结算的海洋）就一直是 0。
+            // 例：cap=68、11 份 → ceil 得 7（10 种先拿走 70，第 11 种 −2 → 0）；
+            //     整除得 6（11 × 6 = 66，每种都有）。
+            int perKind = Mathf.Max(1, cap / totalKinds);
             int taken = 0;
 
             if (list != null)
@@ -454,7 +508,16 @@ namespace LogisticsHub
                     for (int q = 0; q < n; q++)
                     {
                         if (!Store(sc, v.productId, 1))
-                            return taken;                          // 仓储满了就停，别把矿挖掉却存不下
+                        {
+                            // 【0.9.80】这种矿没有可用卡槽（右列被别的矿 / 气体占满）。
+                            // 只跳过它，别连累其它矿 —— 以前这里 return，一颗 12 种资源的
+                            // 星球配 10 格，整轮采矿就全停了，表现是「这颗星球完全不采矿」。
+                            if (_noSlot.Add(sc.entityId))
+                                Plugin.Log.LogWarning("采矿受阻: 站 id=" + sc.id + " 的 " +
+                                                      ItemNameOf(v.productId) + " 没有可用卡槽（右列 " +
+                                                      autoSlots + " 格已占满），已跳过它继续采其它矿");
+                            break;
+                        }
                         Deplete(factory, vi);
                         taken++;
                     }
@@ -516,6 +579,7 @@ namespace LogisticsHub
             Prune(_powerAcc, entityId);
             Prune(_limLog, entityId);
             Prune(_idle, entityId);
+            _noSlot.Remove(entityId);
         }
 
         /// <summary>【0.9.48】按实体号清掉所有行星里的这条缓存（拆站时调用）。</summary>
@@ -590,7 +654,11 @@ namespace LogisticsHub
             var list = new List<int>(48);
             var kinds = new List<KeyValuePair<float, int>>(best.Values);
             kinds.Sort((a, b) => a.Key.CompareTo(b.Key));
-            for (int i = 0; i < kinds.Count && list.Count < 12; i++)
+            // 【0.9.84】每种矿取最近的一条，最多 24 种（原 12）。
+            // 装星环 / 创世之书之后一颗星球 12~16 种资源很常见，12 种的上限会把
+            // 「距离最远的那几种」直接排除在 list 之外 —— 它们的卡槽配了、储量也够，
+            // 但采矿循环永远遍历不到，表现就是「库存一直是 0」。
+            for (int i = 0; i < kinds.Count && list.Count < 24; i++)
                 list.Add(kinds[i].Value);
 
             near.Sort((a, b) => a.Key.CompareTo(b.Key));
@@ -603,7 +671,23 @@ namespace LogisticsHub
             return list;
         }
 
-        /// <summary>缓存里是否还有能采的矿（原判断 <c>amount &gt;= 0</c> 恒为真，导致矿挖空后永不重建）。</summary>
+        /// <summary>
+        /// 缓存里的矿脉是否还能用。
+        ///
+        /// 【0.9.84】判据从「list 里**任意一条**还有量」改成「list 里**每一条**都还有量」。
+        ///
+        /// <para>
+        /// 原判据的问题是：<see cref="Collect"/> 给每种矿只挑**最近的一条**，
+        /// 而 <see cref="HasOre"/> 只要看到其它 9 种还有量就返回 true，缓存永远不重建。
+        /// 于是「深层熔岩」那一条（全星球只有 21 处、站附近没有）被采空之后，
+        /// 这种矿就再也不会被换进来 —— 表现是卡槽配着、储量显示 177 万、库存永远是 0。
+        /// </para>
+        /// <para>
+        /// 现在只要发现 list 里有采空的条目就重建，<see cref="Collect"/> 会自动跳过
+        /// <c>amount &lt;= 0</c> 的矿脉、给这种矿换一条还有量的最近矿脉。
+        /// 重建频率 = 一条矿脉采空一次（几十万储量），不是每帧。
+        /// </para>
+        /// </summary>
         private static bool HasOre(PlanetFactory factory, List<int> list)
         {
             if (list == null || list.Count == 0)
@@ -617,10 +701,12 @@ namespace LogisticsHub
                 if (vi <= 0 || vi >= pool.Length)
                     continue;
                 VeinData v = pool[vi];
-                if (v.id == vi && v.productId > 0 && v.amount > 0)
-                    return true;
+                if (v.id != vi || v.productId <= 0)
+                    continue;
+                if (v.amount <= 0)
+                    return false;        // 有一条采空：重建，让这种矿换一条矿脉
             }
-            return false;
+            return true;
         }
 
         /// <summary>

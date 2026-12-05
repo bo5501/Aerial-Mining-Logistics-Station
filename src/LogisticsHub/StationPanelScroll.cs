@@ -186,8 +186,9 @@ namespace LogisticsHub
 
             FixDeliveryGroup(ins, sc, rows.Length);
 
+            int limit = SlotLimit(rows.Length, sc.storage.Length);
             int shown = 0;
-            for (int i = 0; i < sc.storage.Length && shown < rows.Length; i++)
+            for (int i = 0; i < limit && shown < rows.Length; i++)
             {
                 if (sc.storage[i].itemId <= 0)
                     continue;
@@ -251,7 +252,13 @@ namespace LogisticsHub
 
             int sig = 17;
             StationStore[] st = sc.storage;
-            for (int i = 0; i < st.Length; i++)
+
+            // 【0.9.79】Nebula 兜底：它的面板补丁拿 storageUIs 的长度当上限索引本站卡槽。
+            // 越界保护没挂上时（Nebula 改了方法名 / 程序集还没加载），只把「原版行数以内」的
+            // 格子放进窗口 —— 面板退化成只显示前几格，但不会把游戏崩掉。
+            int limit = SlotLimit(_rows != null ? _rows.Length : 6, st.Length);
+
+            for (int i = 0; i < limit; i++)
             {
                 if (st[i].itemId <= 0)
                     continue;                       // 空格不占行（左列通常前几格就空）
@@ -260,6 +267,21 @@ namespace LogisticsHub
             }
             sig = unchecked(sig * 31 + slots.Count);
             _sig = sig;
+        }
+
+        /// <summary>
+        /// 可以交给面板显示的卡槽上限。
+        ///
+        /// 正常情况下就是 <c>storage.Length</c>（本站 20）—— 行只有 <paramref name="rows"/> 个，
+        /// 靠滑动窗口翻。但装了 Nebula 而越界保护没挂上时必须收窄到 <paramref name="rows"/>：
+        /// Nebula 的 <c>_OnUpdate_Prefix</c> 会拿行的 <c>index</c> 直接索引原版那个定长数组，
+        /// 下标一旦 ≥ 行数就是 <c>IndexOutOfRangeException</c>（见 <see cref="NebulaCompat"/>）。
+        /// </summary>
+        private static int SlotLimit(int rows, int stored)
+        {
+            if (NebulaCompat.Present && !NebulaCompat.Guarded && rows > 0 && stored > rows)
+                return rows;
+            return stored;
         }
 
         private static void ClampStart(int rows)

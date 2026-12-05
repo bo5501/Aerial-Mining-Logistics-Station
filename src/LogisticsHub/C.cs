@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.51";
+        public const string Version = "0.9.53";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -402,6 +402,31 @@ namespace LogisticsHub
         /// <summary>后段（自动矿）起始索引，必须 = ManualSlots。</summary>
         public const int AutoSlotStart = 10;
 
+        /// <summary>
+        /// 【0.9.80】右列（自动矿）的**默认**格数 = <c>MaxItemKinds - AutoSlotStart</c>。
+        /// 星球资源不超过这个数时，站就是 <see cref="MaxItemKinds"/> 格，和以前完全一样。
+        /// </summary>
+        public const int AutoSlotsDefault = MaxItemKinds - AutoSlotStart;
+
+        /// <summary>
+        /// 【0.9.80】右列（自动矿）的**硬上限**。
+        ///
+        /// 为什么需要「按星球加格」：装星环 / 创世之书之后，一颗星球的资源种类很容易超过 10
+        /// （矿脉 8~9 种 + 海洋 + 原油 + 大气 3~4 种）。右列只有 10 格时，
+        /// <see cref="StationMiner"/> 的 <c>Store</c> 找不到空槽就返回 false，
+        /// <c>MineMixed</c> 直接把这一轮采矿掐掉 —— 玩家看到的就是「这颗星球完全采不出矿」。
+        /// 所以改成：**按本星球实际种类数把 storage 加长**，多余的空格不占存档空间
+        /// （只在真的需要时才长）。
+        ///
+        /// 30 这个数不是随便定的：原版一颗星球最多 9 种矿脉 + 1 海洋 + 1 原油，
+        /// 星环的星球主题会再叠 2~4 种，气体最多 4 种，合计不超过 20；
+        /// 留到 30 是给别的 mod 继续加矿留余量。整站上限 = 10 + 30 = 40 格。
+        /// </summary>
+        public const int MaxAutoSlots = 30;
+
+        /// <summary>站卡槽总数的硬上限（手动 10 + 自动 30）。扩容一律夹在这个范围内。</summary>
+        public const int HardMaxItemKinds = AutoSlotStart + MaxAutoSlots;
+
         // ---- 站体窗口内卡槽排布（只对本站生效，原版站保持 76/1.0）----
         /// <summary>
         /// 卡槽行距。原版 76 px，10 行就是 760 px，窗口高度会到 1916 px、下半截配置面板
@@ -461,6 +486,23 @@ namespace LogisticsHub
         public const long StarGateEnergyAcc = 12_000_000_000L;   // 12 GJ
         public const long WorkEnergyPerTick = 2_000_000L;
         public const long IdleEnergyPerTick = 100_000L;
+
+        /// <summary>
+        /// 【0.9.88】给物流留的电（J）：采矿最多把站内电池吃到**剩这么多**。
+        ///
+        /// <para>
+        /// 原版派单硬卡能量：<c>InternalTickLocal</c> 要 <c>energy &gt; 800 000</c> 才起飞无人机，
+        /// <c>DetermineDispatch</c> 要 <c>energy &gt; 6 000 000</c> 才派货船。本站采矿很吃电
+        /// （9 台 × 26.46 MW ≈ 238 MW），地热只有 57 MW 时电池会被吃到 0 ——
+        /// 日志里那句「电池只剩 0 MJ → 按 24% 限速出矿」就是这个状态。
+        /// </para>
+        /// <para>
+        /// 后果不是「采得慢」，而是**一格货都运不出去**：站里明明有矿，无人机/货船
+        /// 一架都起不来，玩家看到的就是「不发货」。所以采矿扣电时给物流留一条底线。
+        /// 20 MJ ≈ 3 趟短途货船 / 20 多架次无人机，几十秒就能被地热补回来。
+        /// </para>
+        /// </summary>
+        public const long LogiEnergyFloor = 20_000_000L;   // 20 MJ
 
         // ---- 地爆天星（全球清洗）----
         //

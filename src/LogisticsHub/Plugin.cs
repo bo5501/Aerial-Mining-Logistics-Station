@@ -102,6 +102,17 @@ namespace LogisticsHub
         /// </summary>
         public static bool PanelExpandRows = true;
 
+        /// <summary>
+        /// 【0.9.85】装了星环时，本站的岩浆(6251) / 深层熔岩(6202) / 熔融金属(6203)
+        /// 能不能设为「星际供应」，配置 <c>Compat/AllowMagmaSupply</c>，默认 true。
+        ///
+        /// 星环 v0.7.6 起刻意把这三个流体在星际站上的「星际供应」强制改成「仓储」
+        /// （<c>StellarStationBanMagma</c> 的 Prefix），这是它的玩法设计。
+        /// 本站是采矿站、岩浆就是要运出去的，所以默认豁免它；想按星环原设计玩就改成 false。
+        /// 详见 <see cref="MagmaCompat"/>。
+        /// </summary>
+        public static bool AllowMagmaSupply = true;
+
         /// <summary>【0.9.76】站体渲染路线：auto（默认）/ instanced（= 0.9.50）/ self（自绘）。</summary>
         public static string BodyRenderMode = "auto";
 
@@ -304,6 +315,15 @@ namespace LogisticsHub
                     "开（默认）= 6 行窗口，鼠标在右侧面板上滚动滚轮按格翻页，20 格都能看到；\n" +
                     "面板左下角会显示「显示 1-6 / 共 N 格」。\n" +
                     "关 = 退回原版 6 行（只显示前 6 个有货的格子，不翻页）。").Value;
+
+                AllowMagmaSupply = Config.Bind("Compat", "AllowMagmaSupply", true,
+                    "装了「星环 / ProjectOrbitalRing」时：本站的岩浆(6251)、深层熔岩(6202)、\n" +
+                    "熔融金属(6203) 能不能设为「星际供应」。\n" +
+                    "开（默认）= 可以。星环原本会在 SetStationStorage 里把这三个流体的\n" +
+                    "「星际供应」静默改成「仓储」，于是面板上点「星际供应」永远改不回去；\n" +
+                    "本站是采矿站，岩浆正是要靠星际运输送出去的，所以这里豁免它。\n" +
+                    "关 = 尊重星环的设计（这三个流体只能行星内供应，不能跨星系）。\n" +
+                    "只影响本站，原版物流塔和星环自己的港一律照旧。").Value;
             }
             catch (Exception e)
             {
@@ -378,6 +398,32 @@ namespace LogisticsHub
 
             try
             {
+                // 【0.9.79】Nebula 是可选依赖，按名字运行时找，不能 using。
+                // 它那两个面板补丁拿「原版 6 行」的 storageUIs 索引「本站 20 格」的下标，
+                // 多人联机下拖最大量滑块必抛 IndexOutOfRangeException（见 NebulaCompat 注释）。
+                NebulaCompat.Install(_harmony);
+            }
+            catch (Exception e)
+            {
+                Log.LogWarning("Nebula 兼容挂载失败（不影响单机）: " + e);
+            }
+
+            try
+            {
+                // 【0.9.85】星环把「岩浆 / 深层熔岩 / 熔融金属」的星际供应强制改成仓储，
+                // 本站是采矿站、要跨星系运岩浆。豁免逻辑在 MagmaCompat 的补丁类里
+                // （Patch_MagmaSupplyKeep，由上面的逐类打补丁自动落地），这里只报个状态。
+                if (ModCompat.HasOrbitalRing && AllowMagmaSupply)
+                    Log.LogInfo("星环兼容: 本站的岩浆 / 深层熔岩 / 熔融金属 允许设为「星际供应」" +
+                                "（星环默认会把它们静默改成仓储；要按它的设计玩就改 Compat/AllowMagmaSupply=false）");
+            }
+            catch (Exception e)
+            {
+                Log.LogWarning("星环岩浆兼容状态输出失败（不影响功能）: " + e);
+            }
+
+            try
+            {
                 // 字符串要早注册（CommonAPI 的字符串表在加载阶段就消费了），
                 // proto 本身则等 LDBTool 的 PreAddDataAction（见下）。
                 Protos.EnsureStrings();
@@ -426,6 +472,10 @@ namespace LogisticsHub
 
             if (!Protos.IsPreloaded && GameMain.data != null)
                 Protos.PreloadAll();
+
+            // NebulaWorld 可能要等它自己的补丁第一次执行才被加载，这里低频重试补挂保护。
+            try { NebulaCompat.Tick(); }
+            catch { }
         }
 
         private void OnDestroy()

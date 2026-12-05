@@ -630,7 +630,7 @@ namespace LogisticsHub
             int pgN = protos.GetLength(0), slN = protos.GetLength(1);
 
             for (int s = 1; s <= 11 && s < slN; s++)
-                if (protos[page, s] == null && BuildMenuSlots.Ok(menu, s))
+                if (protos[page, s] == null && Safe(menu, protos, page, s))
                     return page * 100 + s;
 
             for (int p = 1; p <= 9 && p < pgN; p++)
@@ -638,10 +638,26 @@ namespace LogisticsHub
                 if (p == page)
                     continue;
                 for (int s = 1; s <= 11 && s < slN; s++)
-                    if (protos[p, s] == null && BuildMenuSlots.Ok(menu, s))
+                    if (protos[p, s] == null && Safe(menu, protos, p, s))
                         return p * 100 + s;
             }
             return -1;
+        }
+
+        /// <summary>
+        /// 这一格能不能放我们：按钮齐全 + 不是星环（OrbitalRing）的预定席。
+        ///
+        /// 后半条是 0.9.77 加的：星环的建造栏格写死在它的数据里，不参与我们的扫描。
+        /// 自动校正如果把我们挪到它的格子上，就会反过来把它的建筑顶掉
+        /// （<c>UIBuildMenu.StaticLoad</c> 同格后注册者胜，先注册的那栋在菜单里点不到）。
+        /// </summary>
+        private static bool Safe(UIBuildMenu menu, ItemProto[,] protos, int page, int slot)
+        {
+            if (!BuildMenuSlots.Ok(menu, slot))
+                return false;
+            if (OrbitalRingCompat.BuildSlotReserved(page * 100 + slot))
+                return false;
+            return true;
         }
     }
 
@@ -1024,11 +1040,15 @@ namespace LogisticsHub
 
                 var arr = new UIStationStorage[C.ManualSlots];
                 Array.Copy(old, arr, old.Length);
+                bool bad = false;
                 for (int i = old.Length; i < arr.Length; i++)
                 {
                     UIStationStorage u = UnityEngine.Object.Instantiate(__instance.storageUIPrefab, parent);
                     if (u == null)
-                        continue;
+                    {
+                        bad = true;                     // 补造失败：整批放弃，绝不留下 null
+                        break;
+                    }
                     var rt = u.transform as RectTransform;
                     if (rt != null)
                         rt.anchoredPosition = new Vector2(40f, -90f - 76f * i);
@@ -1036,6 +1056,13 @@ namespace LogisticsHub
                     u.stationWindow = __instance;
                     u._Create();
                     arr[i] = u;
+                }
+                if (bad)
+                {
+                    // 【0.9.79】原样保留旧数组。留 null 的话 Nebula 的 _OnOpen_Postfix
+                    // 会 foreach 全部行去 _Close()，直接空引用崩在多人联机里。
+                    Plugin.Log.LogWarning("站体窗口卡槽: 克隆失败，保持原版 " + old.Length + " 格");
+                    return;
                 }
                 StationPanel.SlotsField.SetValue(__instance, arr);
                 Plugin.Log.LogInfo("站体窗口卡槽: " + old.Length + " → " + arr.Length +
@@ -1131,12 +1158,34 @@ namespace LogisticsHub
     /// </summary>
     internal static class StationSlotScan
     {
+        /// <summary>
+        /// 兜底扫描的上限。<b>整条 storage</b>（不是 <c>C.ManualSlots</c>）。
+        ///
+        /// <para>
+        /// 【0.9.85】原来只扫到第 10 格（<c>C.ManualSlots</c>），因为写这段的时候
+        /// 自动矿格（下标 10 起）还没做。现在自动矿格就是「固定供应、由钻孔填」的那批，
+        /// 它们才是岩浆 / 深层熔岩 / 银矿这类资源真正的出货口 ——
+        /// 只扫到第 10 格会让 <c>HasRemoteSupply(itemId)</c> 对第 11 格起的卡槽返回 −1，
+        /// 而原版 <c>StationComponent</c> 的派单逻辑拿它做「货源还在不在」的校验
+        /// （<c>workShipDatas[...].direction &gt; 0</c> 那段）：一旦返回 −1，
+        /// 已经在飞的货船会被判成「来源没货」直接取消订单 —— 表现就是「设了星际供应也不送货」。
+        /// </para>
+        /// <para>
+        /// 与 <c>DetermineDispatch</c> / <c>RematchRemotePairs</c> 的口径一致：
+        /// 那两个原版方法本来就是遍历整条 storage 的，只有这四个 <c>Has*</c> 是六段写死。
+        /// </para>
+        /// </summary>
+        private static int Limit(StationStore[] st)
+        {
+            return st != null ? st.Length : 0;
+        }
+
         internal static int Demand(StationComponent sc, int from, int itemId, int need, bool remote)
         {
             StationStore[] st = sc != null ? sc.storage : null;
             if (st == null)
                 return -1;
-            int to = Mathf.Min(C.ManualSlots, st.Length);
+            int to = Limit(st);
             for (int i = from; i < to; i++)
             {
                 if (st[i].itemId != itemId)
@@ -1154,7 +1203,7 @@ namespace LogisticsHub
             StationStore[] st = sc != null ? sc.storage : null;
             if (st == null)
                 return -1;
-            int to = Mathf.Min(C.ManualSlots, st.Length);
+            int to = Limit(st);
             for (int i = from; i < to; i++)
             {
                 if (st[i].itemId != itemId)
@@ -2018,10 +2067,11 @@ namespace LogisticsHub
                     return true;                        // 目标失效：让原版自己处理
                 }
 
-                // 【0.9.61】本站扩到 10 格（2 行 × 5 列）：矿 + 气体往往 6~10 种，
-                // 原来只有 5 格，剩下的完全看不见。
+                // 【0.9.61】本站扩成多行；【0.9.83】行数改成动态 ——
+                // 按这一站「实际有货的种类数」算 ceil(种类/5)，夹在 1~8 行。
+                // 只有 1 行时行高就是原版（不加高、不克隆槽位）。
                 UIControlPanelStorageItem[] items =
-                    ControlPanelSlots.Prepare(__instance, BaseSlots(__instance));
+                    ControlPanelSlots.Prepare(__instance, BaseSlots(__instance), sc);
 
                 StationStore[] storage = sc.storage;
                 int used = 0;
@@ -2071,8 +2121,9 @@ namespace LogisticsHub
     ///
     /// <para>
     /// 【0.9.74】原来这里还有一个挂在 <c>AddFilterResult</c> 上的同类补丁，用
-    /// <c>object[] __args</c> 取参数。HarmonyX 对<b>带 ref 参数</b>的方法不提供可索引的
-    /// <c>__args</c>，实机每次启动都报：
+    /// <c>object[] __args</c> 取参数。**本游戏用的 HarmonyX 2.5.5 根本不支持 <c>__args</c>**
+    /// （源码里只认 <c>__instance / __result / __state / __originalMethod / __runOriginal /
+    /// __exception / ___字段 / __N</c>，`__args` 会掉进「按位置取参」那条分支然后报错），实机每次启动都报：
     /// </para>
     /// <code>
     /// [Error : HarmonyX] Failed to patch UIControlPanelWindow::AddFilterResult:
@@ -2154,9 +2205,13 @@ namespace LogisticsHub
                     if (idx < 0 || idx >= hts.Length)
                         continue;
 
-                    int want = ControlPanelSlots.RowExtra(__instance, res[i]);   // 0 = 不是本站
-                    if (want <= 0)
+                    // 【0.9.83】必须先按「是不是本站」判，再看额外高度：
+                    // 行数从 2 行缩回 1 行时 want 会变成 0，若按 want<=0 直接 continue，
+                    // 之前补上去的那一行高度就永远减不回来了（下一行会一直空着一条缝）。
+                    if (!ControlPanelSlots.IsOurs(res[i]))
                         continue;                       // 只修本站那一行，别碰原版的行
+
+                    int want = ControlPanelSlots.RowExtra(__instance, res[i]);
                     int delta = pos[i + 1] - pos[i] - hts[idx];
                     if (delta == want)
                         continue;                       // 已经对
@@ -2262,6 +2317,18 @@ namespace LogisticsHub
             typeof(UIControlPanelStationInspector).GetField(
                 "storageUIs",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        /// <summary>
+        /// 原版那 6 行（只读，给 <see cref="NebulaCompat"/> 用）。
+        /// 行对象的 <c>index</c> 被我们改写成真实卡槽下标（0~19），所以下标可能 ≥ 数组长度 ——
+        /// 这正是 Nebula 那个越界的来源，见 <see cref="NebulaCompat"/>。
+        /// </summary>
+        internal static UIControlPanelStationStorage[] Rows(UIControlPanelStationInspector ins)
+        {
+            if (FStorageUIs == null || ins == null)
+                return null;
+            return FStorageUIs.GetValue(ins) as UIControlPanelStationStorage[];
+        }
 
         private static void Postfix(UIControlPanelStationInspector __instance)
         {
