@@ -78,6 +78,48 @@
 - **手动**：解压到 `Dyson Sphere Program/BepInEx/plugins/AerialMiningLogisticsStation/`，
   确认里面直接是 `DSPLogisticsHub.dll`。
 
+## 配置（功能参数都能自己改）
+
+进过一次游戏后，本 MOD 会自动生成配置文件：
+
+```
+Dyson Sphere Program/BepInEx/config/com.psd.logisticshub.cfg
+```
+
+**用 r2modman 改（推荐）**：左侧 `Settings` → `Config editor` → 选中本 MOD
+（文件名就是上面那个 `com.psd.logisticshub.cfg`）→ 逐项改 → 保存 → **重启游戏**。
+
+**手动改**：直接拿记事本打开上面那个 `.cfg`，改 `= ` 后面的数字，存盘，重启游戏。
+
+一共 **45 项**，按功能分组，每项下面都有中文说明和取值范围；填了超范围的值会被自动夹回
+边界，不会把存档搞坏。常用几项：
+
+| 分组 | 参数 | 默认 | 作用 |
+|---|---|---|---|
+| Mining | `VeinPerSec` | 1.0 | 单矿脉产量（个/秒）。填 2 = 全部产量翻倍，**不额外耗电** |
+| Mining | `PowerPerMachineMw` | 26.46 | 每台矿机耗电（MW）。后期嫌吃电就调小，0 = 不耗电 |
+| Mining | `MachinesBase` / `MachinesPerTechLevel` | 3 / 1 | 基础矿机台数 / 矿物利用每级加几台 |
+| Mining | `Radius` | 40 | 采矿半径（米），调大能吃到更多矿脉 |
+| Logistics | `MaxShips` | 50 | 星际货船数（**上限 50**，受泊位环限制） |
+| Logistics | `MaxDrones` | 200 | 运输机数量（原版上限 100） |
+| Logistics | `EnergyCapacityGj` | 30 | 站内电池容量（GJ）。装星环时固定 12，本项无效 |
+| Logistics | `EnergyFloorMj` | 20 | 采矿给物流留的保底电量，运力吃紧就调大 |
+| Power | `GeoPowerMwPerIntensity` | 10 | 地热发电系数（MW / 每 1.0 强度） |
+| Turret | `DamageMul` | 1.0 | 炮塔伤害总倍率（激光 + 电浆都乘），填 2 翻倍 |
+| Turret | `LaserDamage` / `PlasmaDamage` | 520 / 1800 | 基座激光 / 塔顶电浆单发伤害 |
+| Turret | `LaserEnergyMj` / `PlasmaEnergyMj` | 18 / 20 | 每发耗电（MJ），填 0 = 不耗电 |
+| Emp | `Damage` / `Slow` | 500 / 0.75 | 干扰带每发伤害 / 减速强度 |
+| Purge | `HpTriggerPercent` | 40 | 耐久掉到几 % 自动「地爆天星」 |
+| Purge | `CooldownSeconds` / `BombDamage` | 60 / 200000 | 清洗冷却 / 炮弹伤害 |
+| Repair | `PercentPerSec` | 2 | 自动修复速度（每秒回最大耐久的 %） |
+| Fusion | `BasePowerMw` / `StepPowerMw` | 100 / 200 | 核电基础功率 / 每 3 级矿物利用 +多少 MW |
+| Gas | `CollectSpeed` | 10 | 大气吸收倍率（= 几座原版轨道采集器） |
+| Compat | `AllowMagmaSupply` | true | 装了星环时，岩浆能否设为「星际供应」 |
+| Body | `RenderMode` | auto | 站体渲染路线，显示异常时改 `self`（要重进存档） |
+
+> **改完要重启游戏**（少数项如 `MaxShips` / `MaxDrones` / `RenderMode` 需要重建这座站或重进存档）。
+> 升级 MOD 不会重置你改过的值，只有新增的参数会用默认值。
+
 ## 站体窗口怎么看
 
 点站体就打开，和原版物流塔一样。

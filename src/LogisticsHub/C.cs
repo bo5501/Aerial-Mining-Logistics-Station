@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.53";
+        public const string Version = "0.9.54";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -180,13 +180,18 @@ namespace LogisticsHub
         public const float PortPoseY = 0.2f;     // 传送带带面高度（与 BuildTool_Path 的地面基准一致）
 
         // ---- 空中采矿：钻孔取矿 ----
-        public const bool EnableSurfaceMining = true;
+        //
+        // 【0.9.54】下面这一批从 const 改成 static 字段，由 <see cref="Settings"/> 在插件
+        // Awake 时按 config/com.psd.logisticshub.cfg 覆盖（r2modman 的 Config editor 里能改）。
+        // 写成 static 而不是让调用方改读 Plugin.xxx，是为了让所有既有调用点（C.MineRadius …）
+        // 一行都不用动 —— 默认值仍然是这里写的数，玩家没改配置时行为与之前完全一致。
+        public static bool EnableSurfaceMining = true;
         /// <summary>
         /// 优先吸附半径（米）。半径内的矿脉全部纳入，半径外按距离取最近的，
         /// 并保证每种矿物至少有一条可采 —— 站址常常在空地上，只按半径吸会「配好货但永远不出矿」。
         /// </summary>
-        public const float MineRadius = 40f;
-        public const float MinePeriod = 1.0f;    // 每 1 s 结算一个周期
+        public static float MineRadius = 40f;
+        public static float MinePeriod = 1.0f;    // 每 1 s 结算一个周期
 
         // 【0.9.27】采矿基准改成原版「大型采矿机」（高级采矿机，itemId 2302）。
         //
@@ -225,7 +230,7 @@ namespace LogisticsHub
         /// 本版起 1 台机的定义固定为「原版 300% 大矿机 × 12 条矿脉」= 36 个/s，
         /// 不随任何 mod 或游戏版本漂移；LDB 的真实值只打进日志做对照（见 StationMiner.Tick）。
         /// </summary>
-        public const float MineBaseVeinPerSec = 1.0f;
+        public static float MineBaseVeinPerSec = 1.0f;
         // 【0.9.49】采矿从「倍率」改成「台数」，口径跟玩家对齐：
         //   1 台 = 原版大型采矿机拉到滑条上限 300%、覆盖 12 条矿脉
         //        = 12 × 60 × 3 = 2160 个/min = 36 个/s（满强度地热、矿物利用 Lv0）
@@ -235,9 +240,9 @@ namespace LogisticsHub
         /// <summary>原版大型采矿机滑条上限（300%）。1 台机的产出 = 12 条矿脉 × 这个倍率。</summary>
         public const float MineMachineSpeed = 3.00f;
         /// <summary>Lv0、满强度地热的基准台数（3 台 = 900% 原版 100%）。</summary>
-        public const int MineMachineBase = 3;
+        public static int MineMachineBase = 3;
         /// <summary>「矿物利用」每升一级增加的台数。</summary>
-        public const int MineMachinePerTechLevel = 1;
+        public static int MineMachinePerTechLevel = 1;
         /// <summary>
         /// 每台机的耗电（MW）= 原版大型采矿机 300% 的标称功率 2.94 × 3² = 26.46 MW。
         /// 只有三分之一功率会从「待机功率」里扣回来，这里直接取标称值当口径。
@@ -313,7 +318,7 @@ namespace LogisticsHub
         /// 地热强度对采矿速度的加成上限：强度 3.0 时每周期多吸 3 倍。
         /// 地热只用来「加速钻孔」和面板读数，站点能量由电网 + 地热发电共同供给。
         /// </summary>
-        public const float GeoMineBoostMax = 3.00f;
+        public static float GeoMineBoostMax = 3.00f;
 
         // ---- 地热发电（0.9.4 重新接回，这次是「真的产出能量」）----
         // 0.6.0 曾把底座自发电彻底删掉，理由是「凭空 30 MW」。但那样一来
@@ -331,7 +336,7 @@ namespace LogisticsHub
         //   量级参照：塔顶 18 座电浆炮满速需 327 MW、采矿 Lv0 需 79 MW，
         //   满强度热点上的地热刚好能顶掉采矿那一份，不再只是个零头。
         /// <summary>地热强度 ×1.0 时的发电功率（W）。满强度 3.0 → 30 MW。</summary>
-        public const float GeoPowerPerSec = 10_000_000f;
+        public static float GeoPowerPerSec = 10_000_000f;
         // 【0.9.37】地热转换功率也跟「矿物利用」等级走（玩家要求「地热也要同步绑定等级」）。
         // 口径与采矿速度同一套线性累加：功率 ×(1 + 0.15 × Lv)。
         // 0.9.51 系数提到 10 MW 后：Lv0 满强度 = 30 MW，Lv6（×1.90）= 57 MW，
@@ -339,7 +344,7 @@ namespace LogisticsHub
         // 为什么比采矿的 +10%/级 高 5 个点：地热量级本来就小，若也按 10% 累加，
         // 玩家升到 Lv6 只多几 MW，等于没感觉。
         /// <summary>「矿物利用」每级给地热转换功率的加成（0.15 = +15%/级）。</summary>
-        public const float GeoTechPerLevel = 0.15f;
+        public static float GeoTechPerLevel = 0.15f;
         /// <summary>地热倍率上限（×4，即 Lv20 到顶）。</summary>
         public const float GeoTechMulMax = 4.00f;
         /// <summary>
@@ -347,7 +352,7 @@ namespace LogisticsHub
         /// 站点能量也一并由地热充上来。达不到就必须接电网 ——
         /// 这样「通电才工作」的设定还在，同时「打洞取能量」在好矿点上真的能顶用。
         /// </summary>
-        public const float GeoSelfPowerMin = 1.05f;
+        public static float GeoSelfPowerMin = 1.05f;
 
         // ---- 0.9.5 的「并网发电机组」常量已删除（0.9.51 清理）----
         // 当年想让底座在电网里算一台发电机（EnableGeoGenerator / GeoGenPower = 6 MW /
@@ -373,13 +378,13 @@ namespace LogisticsHub
         public const bool EnableOceanMining = true;
 
         // ---- 站内功能 ----
-        public const int MaxShips = 50;          // 上下两层泊位各 25
+        public static int MaxShips = 50;          // 上下两层泊位各 25
         /// <summary>
         /// 运输机（小货运船）数量。原版物流塔上限 100，这里按用户要求给到 200；
         /// StationComponent 的 idleDroneCount 是 int（不像 idleShipIndices 是 ulong 位图），
         /// 200 不受位宽限制。
         /// </summary>
-        public const int MaxDrones = 200;
+        public static int MaxDrones = 200;
         /// <summary>
         /// 卡槽数（20 = 两段语义不同）：
         ///   前段 <c>[0, ManualSlots)</c> —— 玩家自己配货（原版的「供应/需求」那一套）；
@@ -466,15 +471,15 @@ namespace LogisticsHub
         /// 若想改成「整列合计 50 万」，把 <see cref="AutoCapMax"/> 改成 50 000 即可，
         /// 曲线、封顶等级都不用动。
         /// </summary>
-        public const int AutoCapBase = 20000;
-        public const int AutoCapPerLevel = 30000;
+        public static int AutoCapBase = 20000;
+        public static int AutoCapPerLevel = 30000;
         public const int AutoCapMax = 500000;
         /// <summary>
         /// 站内能量池上限。原版站点是 800 MJ，用户实测觉得太小（面板上「电池 701/800 MJ」
         /// 一格就满了，50 艘货船起两趟就空）—— 0.9.9 起提到 30 GJ。
         /// 注意它同时写进存档（StationComponent.energyMax），老存档要在运行时纠正一次。
         /// </summary>
-        public const long MaxEnergyAcc = 30_000_000_000L;   // 30 GJ
+        public static long MaxEnergyAcc = 30_000_000_000L;   // 30 GJ
         /// <summary>
         /// 星环（OrbitalRing）「超空间中继器」的判定线：它的 <c>DispatchSupplyShip</c> /
         /// <c>DispatchDemandShip</c> Prefix 写的是
@@ -502,7 +507,7 @@ namespace LogisticsHub
         /// 20 MJ ≈ 3 趟短途货船 / 20 多架次无人机，几十秒就能被地热补回来。
         /// </para>
         /// </summary>
-        public const long LogiEnergyFloor = 20_000_000L;   // 20 MJ
+        public static long LogiEnergyFloor = 20_000_000L;   // 20 MJ
 
         // ---- 地爆天星（全球清洗）----
         //
@@ -545,10 +550,10 @@ namespace LogisticsHub
         }
 
         /// <summary>站体耐久跌到这个比例（含）以下就自动触发。0.40 = 40%。</summary>
-        public const float PurgeHpTrigger = 0.40f;
+        public static float PurgeHpTrigger = 0.40f;
 
         /// <summary>两次清洗之间的冷却（秒）。手动和自动共用同一条冷却。</summary>
-        public const float PurgeCooldown = 60f;
+        public static float PurgeCooldown = 60f;
 
         /// <summary>
         /// 地毯轰炸持续帧数（60 fps 下 1800 帧 = 30 秒）。
@@ -571,7 +576,7 @@ namespace LogisticsHub
         public const float PurgeOfflineTimeout = 300f;
 
         /// <summary>每发炮弹的中心伤害。黑雾普通地面单位约 3~6 万血，一发清一片。</summary>
-        public const int PurgeBombDamage = 200_000;
+        public static int PurgeBombDamage = 200_000;
 
         /// <summary>满伤害半径（米）。</summary>
         public const float PurgeBlastInner = 14f;
@@ -766,7 +771,7 @@ namespace LogisticsHub
         /// 原版磁化电浆炮对空 140 m，×3.5 = 490 m。基座对地不走这个系数了（见
         /// <see cref="TurretHullRadius"/>：从外壳量 40 m 才是原版手感）。
         /// </summary>
-        public const float TurretRangeScale = 3.5f;
+        public static float TurretRangeScale = 3.5f;
         /// <summary>
         /// 【0.9.47】兜底：塔顶电浆炮的**对空**（行星本地目标）监控范围 = 140 × 3.5。
         ///
@@ -785,8 +790,8 @@ namespace LogisticsHub
         //   基础口径 4 座合计 DPS 7,111 → 11,556；当前存档 ×2.00 → 单发 1040 / DPS 22,222。
         //   **不是纯加强**：满速功耗 333 → 400 MW，同样一块电池的持续作战时长降为 83%（15/18），
         //   但每秒伤害提高 62.5%，净收益仍为正（能量效率 21.3 → 28.9 伤害/MW，详见 C.LaserShotEnergy）。
-        public const int TurretDamage = 520;            // 对地单发伤害（基础值，再 × energyDamageScale）
-        public const float TurretFireInterval = 0.18f;  // 对地射击间隔（s）
+        public static int TurretDamage = 520;            // 对地单发伤害（基础值，再 × energyDamageScale）
+        public static float TurretFireInterval = 0.18f;  // 对地射击间隔（s）
         /// <summary>
         /// 塔顶电浆炮的太空监控范围，**只作为读不到原版数据时的兜底**：
         /// 运行时由 <c>StationTurrets.SpaceRange()</c> 直接读原版磁化电浆炮 prefab 的
@@ -802,8 +807,8 @@ namespace LogisticsHub
         //   射速（1.10 s）刻意**不动**：塔顶是「按功率降速」的，提高射速只会更快把
         //   站内电池抽干、实际 DPS 反而不涨；提单发才是这个模型下唯一有效的加强。
         //   代价见 C.PlasmaShotEnergy —— 每发能耗同步翻倍（10 → 20 MJ）。
-        public const int TurretDamageSpace = 1800;      // 电浆炮单发伤害（基础值，再 × energyDamageScale）
-        public const float TurretFireIntervalSpace = 1.10f;
+        public static int TurretDamageSpace = 1800;      // 电浆炮单发伤害（基础值，再 × energyDamageScale）
+        public static float TurretFireIntervalSpace = 1.10f;
         /// <summary>
         /// 【0.9.24】「打不动就放」：同一目标连续开火这么多秒还没击毁，判定为打不动的
         /// （无敌单位 / 护盾里 / 别的 mod 的怪），拉黑 <see cref="TurretGiveUpHold"/> 秒换目标。
@@ -831,7 +836,7 @@ namespace LogisticsHub
         //   （0.9.45 的 320/15 MJ 时是 21.3），仍比 0.9.60 之前高约 35%。
         //   只提 20% 而不按单发比例提 62.5%（≈24.4 MJ）的原因：实际供电多在 160 MW 左右，
         //   按比例提会把发数压到 6.7 发/s，实际 DPS 反而与 0.9.60 持平，等于白改。
-        public const long LaserShotEnergy = 18_000_000L;
+        public static long LaserShotEnergy = 18_000_000L;
 
         // ---- 0.9.25：电浆炮「上子弹」= 塔顶电力 ----
         // 原版磁化电浆炮本来就不吃实体弹药（DSP 全系炮塔都是能量武器），所以塔顶这 18 座
@@ -854,7 +859,7 @@ namespace LogisticsHub
         //   坏消息是打**小目标**会变慢：一发 3600 秒杀 800 血的小兵，剩下的 2800 是纯浪费，
         //   而发数只有原来一半。所以「想清小兵」请靠基座激光（0.9.60 已提到 520/0.18s），
         //   塔顶的定位就是重炮：打太空舰队、打母巢。
-        public const long PlasmaShotEnergy = 20_000_000L;
+        public static long PlasmaShotEnergy = 20_000_000L;
 
         // ---- 0.9.30：第 10 格 = 核电燃料格（氘核燃料棒 → 发电）----
         // 用户要求：「左列最后一个（第 10 个）卡槽做成核电发电机，只需要请求氘核燃料棒来发电」。
@@ -883,9 +888,9 @@ namespace LogisticsHub
         // 后期塔顶 18 座电浆炮满速要 327 MW，光靠电网 120 MW 早就顶不住，
         // 必须让核电跟着科技一起长大。
         /// <summary>核电基础输出（MW）= 矿物利用 Lv0~2 时的功率。</summary>
-        public const float FusionPowerBaseMw = 100f;
+        public static float FusionPowerBaseMw = 100f;
         /// <summary>每满 <see cref="FusionPowerStepLevels"/> 级矿物利用，核电 +这么多 MW。</summary>
-        public const float FusionPowerStepMw = 200f;
+        public static float FusionPowerStepMw = 200f;
         /// <summary>核电提档所需的矿物利用级数（3 级一档）。</summary>
         public const int FusionPowerStepLevels = 3;
         /// <summary>读不到 ItemProto.HeatValue 时的兜底热值（氘核燃料棒 600 MJ）。</summary>
