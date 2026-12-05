@@ -65,6 +65,7 @@ namespace LogisticsHub
                 PrefabPath = "",           // 空 → 不去 Resources.Load，prefabDesc 由我们挂
             };
             LDBTool.PreAddProto(model);
+            _modelProto = model;
 
             var item = new ItemProto
             {
@@ -95,6 +96,7 @@ namespace LogisticsHub
             };
             ApplyIcon(item);
             LDBTool.PreAddProto(item);
+            _itemProto = item;
 
             // 配方占位：原料 id 等 LDB 就绪后按名字反查再填回（见 ResolveRecipeItems）
             var recipe = new RecipeProto
@@ -117,6 +119,7 @@ namespace LogisticsHub
                 NonProductive = false,
             };
             LDBTool.PreAddProto(recipe);
+            _recipeProto = recipe;
 
             RegisterTech();
 
@@ -953,6 +956,15 @@ namespace LogisticsHub
             if (_preloaded)
                 return;
 
+            // 【0.9.60】时序守卫：PreloadAll 会被好几个地方兜底调用（VFPreload 前缀、
+            // SkillSystem 构造前缀、Plugin.Update），实测**比 LDBTool 真正 Add 更早**。
+            // 那一刻表里只有原版 proto，按 ID 扫还会撞到同号元素 —— 一旦在这里把
+            // _preloaded 置上，LDBTool 加完后的那次（PostAddDataAction）就被永久跳过，
+            // 科技/物品/配方全都没预加载。所以：没注册过、或三个 proto 还没进表，一律
+            // 直接返回（不置位），等下一次。
+            if (!Registered)
+                return;
+
             var items = LDB.items;
             var models = LDB.models;
             var recipes = LDB.recipes;
@@ -960,8 +972,10 @@ namespace LogisticsHub
                 return;
 
             ModelProto model = FindModel();
-            if (model == null)
-                return;     // LDBTool 还没把我们的 proto 加进来
+            ItemProto firstItem = FindItem();
+            RecipeProto firstRecipe = FindRecipe();
+            if (model == null || firstItem == null || firstRecipe == null)
+                return;     // LDBTool 还没把我们的 proto 加进表，下次再来
 
             _preloaded = true;
             Plugin.Log.LogInfo("开始预加载 mod proto…");
@@ -1351,19 +1365,46 @@ namespace LogisticsHub
             return -1;
         }
 
+        // 【0.9.60】注册时创建的三个 proto 实例。**必须留引用**：按 ID 扫表会撞到原版同号元素
+        // （本站 ModelId=673，原版模型表里就有 673 号），一旦误命中，PreloadAll 会以为
+        // 「LDBTool 已经加完了」，把 _preloaded 置上，真正需要预加载的那次被永久跳过 ——
+        // 表现就是日志里「科技预加载: 表里找不到本 mod 的科技」+ 科技节点没图标/研究材料错。
+        private static ModelProto _modelProto;
+        private static ItemProto _itemProto;
+        private static RecipeProto _recipeProto;
+
         public static ModelProto FindModel()
         {
+            // 有注册实例就只认它：不在表里 = LDBTool 还没 Add，返回 null 让调用方等
+            if (_modelProto != null)
+                return InSet(LDB.models, _modelProto) ? _modelProto : null;
             return FindInSet(LDB.models, C.ModelId, m => m.ID == C.ModelId);
         }
 
         public static ItemProto FindItem()
         {
+            if (_itemProto != null)
+                return InSet(LDB.items, _itemProto) ? _itemProto : null;
             return FindInSet(LDB.items, C.ItemId, i => i.ID == C.ItemId);
         }
 
         private static RecipeProto FindRecipe()
         {
+            if (_recipeProto != null)
+                return InSet(LDB.recipes, _recipeProto) ? _recipeProto : null;
             return FindInSet(LDB.recipes, C.RecipeId, r => r.ID == C.RecipeId);
+        }
+
+        /// <summary>这个实例是否已经在 <paramref name="set"/> 的 dataArray 里（引用比对，不看 ID）。</summary>
+        private static bool InSet<T>(ProtoSet<T> set, T proto) where T : Proto
+        {
+            if (proto == null || set?.dataArray == null)
+                return false;
+            var data = set.dataArray;
+            for (int i = 0; i < data.Length; i++)
+                if (ReferenceEquals(data[i], proto))
+                    return true;
+            return false;
         }
 
         /// <summary>

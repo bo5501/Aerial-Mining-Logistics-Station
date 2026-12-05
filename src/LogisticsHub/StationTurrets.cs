@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -36,6 +37,12 @@ namespace LogisticsHub
             public float Age;
             public bool Seen;
             public bool Powered;
+            /// <summary>【0.9.63】站体（基座 / 塔身 / 碟体）—— 我们自己的普通 MeshRenderer。
+            /// 不再依赖原版 GPU 实例化（0.9.61 / 0.9.62 两版都栽在那条路径上）。</summary>
+            public MeshRenderer Body;
+            /// <summary>【0.9.75】站体里那几块透明件（玻璃 / 光柱槽）单独一个 renderer，
+            /// 让它走透明队列 —— 混在不透明 renderer 里会挡住基座激光塔和激光射线。</summary>
+            public MeshRenderer BodyFx;
 
             // ---- 0.9.23 武器系统：直接借用原版高频激光塔的连续射线 ----
             // LaserId[t*3+b] = 工厂 skillSystem.turretLaserContinuous 池里的句柄，0 表示当前没有射线。
@@ -261,7 +268,7 @@ namespace LogisticsHub
                 Rig rig;
                 if (!_rigs.TryGetValue(sc.entityId, out rig))
                 {
-                    rig = CreateRig();
+                    rig = CreateRig(factory, sc.entityId);
                     if (rig == null)
                         continue;
                     _rigs[sc.entityId] = rig;
@@ -270,6 +277,30 @@ namespace LogisticsHub
                 rig.Seen = true;
                 rig.Age += dt;
                 live++;
+
+                // 【0.9.76】站体渲染归属：
+                // · 自绘（rig.Body != null）→ 每帧把原版实例摘掉，免得同一块几何画两遍；
+                //   读档 / 蓝图粘贴时游戏会再补一个实例，下一帧这里再摘一次（幂等）。
+                // · 原版画（rig.Body == null）→ 什么都不做，交给 GPUInstancingManager。
+                // · 兜底：CreateRig 那一刻原版还没挂上实例，但后面也没挂上 ——
+                //   这时补建自绘，绝不留下「站体整块不见」。
+                if (rig.Body != null)
+                {
+                    StationRender.ReleaseInstanced(factory, sc.entityId);
+                }
+                else if (rig.Age > 2f && !StationRender.InstancedAlive(factory, sc.entityId))
+                {
+                    // 给原版 2 秒把实例挂上（读档 / 建造那一帧 objectRenderers 可能还没建）。
+                    // 过了还没挂上就说明这条路真的不通，补建自绘兜底。
+                    MeshRenderer bmr, fmr;
+                    if (StationRender.BuildSelfBody(rig.Root.transform, out bmr, out fmr))
+                    {
+                        rig.Body = bmr;
+                        rig.BodyFx = fmr;
+                        StationRender.ReleaseInstanced(factory, sc.entityId);
+                        StationRender.LogRoute(true);
+                    }
+                }
 
                 // 【0.9.48】生产类逻辑（钻孔 / 采矿 / 吸气 / 清洗检测 / 自动修复）已经
                 // 全部搬到 StationGlobal，由 GameMain.FixedUpdate 对**全星系**的站驱动 ——
@@ -606,7 +637,7 @@ namespace LogisticsHub
             }
         }
 
-        private Rig CreateRig()
+        private Rig CreateRig(PlanetFactory factory, int entityId)
         {
             try
             {
@@ -632,6 +663,25 @@ namespace LogisticsHub
                 rig.IgnoreAstro = new int[8];
                 rig.IgnoreT = new float[8];
                 rig.ScanTimer = 0f;
+
+                // ---- 站体本体 ----
+                // 【0.9.76】默认交回原版 GPU 实例化（= 0.9.50 的做法）：站体由游戏统一喂光照、
+                // 逐个 submesh 按自己材质的队列排序，基座 4 座激光塔的明暗和激光射线的遮挡
+                // 才会和 0.9.50 一致。0.9.63 ~ 0.9.75 自己画的那些副作用（塔底发白糊掉、
+                // 激光被挡）就是这么来的。
+                // 只有原版这条路当前真的画不出来（实例没挂上 / 表里没这一格）时，
+                // 才退回自绘，保证「站体不会整块不见」。路线见 C.BodyRenderMode。
+                bool selfDraw = StationRender.WantSelfDraw(factory, entityId);
+                if (selfDraw)
+                {
+                    MeshRenderer bmr, fmr;
+                    if (StationRender.BuildSelfBody(root.transform, out bmr, out fmr))
+                    {
+                        rig.Body = bmr;
+                        rig.BodyFx = fmr;
+                    }
+                }
+                StationRender.LogRoute(selfDraw);
 
                 // 模板可能因为换星球 / 场景重载被销毁，这里补一次。
                 if (_plasmaTpl == null)
@@ -1096,15 +1146,59 @@ namespace LogisticsHub
             if (_rangeLogged)
                 return;
             _rangeLogged = true;
+            // 【0.9.74】把「原版读到的值」和「兜底值」分开打：以前只打最终值，
+            // 6500 到底是 prefab 的原值还是 C.TurretRangeSpace 兜底，日志里看不出来。
             Plugin.Log.LogInfo("炮塔警戒范围: 基座激光(对地)=" + _groundRange.ToString("0") + " m" +
                                "（外壳 " + C.TurretHullRadius.ToString("0") + " m + 原版激光塔 " +
-                               g.ToString("0") + " m，按**地表弧长**量） / " +
+                               g.ToString("0") + " m" + (g > 0f ? "" : "【读不到，用兜底】") +
+                               "，按**地表弧长**量） / " +
                                "塔顶电浆(对空)=" + _airRange.ToString("0") + " m" +
-                               "（原版磁化电浆炮 " + a.ToString("0") + " m × " +
-                               C.TurretRangeScale.ToString("0.##") + "，按直线距离量） / " +
+                               "（原版磁化电浆炮 " + a.ToString("0") + " m" + (a > 0f ? "" : "【读不到，用兜底】") +
+                               " × " + C.TurretRangeScale.ToString("0.##") + "，按直线距离量） / " +
                                "星区(太空)=" + _spaceRange.ToString("0") + " m" +
-                               "（同一 prefab 的 turretSpaceAttackRange，不缩放）；" +
-                               "地面目标必须在地平线上；空中目标必须在站址天顶以上");
+                               "（prefab turretSpaceAttackRange=" + s.ToString("0") +
+                               (s > 0f ? "" : "【读不到，退到兜底常量 " + C.TurretRangeSpace.ToString("0") + "】") +
+                               "，不缩放）；地面目标必须在地平线上；空中目标必须在站址天顶以上");
+            DumpTurretPrefabs();
+        }
+
+        /// <summary>
+        /// 【0.9.74】一次性把 LDB 里所有「炮塔类」物品的射程打出来。
+        ///
+        /// 只为回答一个具体问题：日志里的「对太空 6500 m」到底是游戏 prefab 的原值，
+        /// 还是我们读不到之后退的兜底常量。扫描逻辑和 <see cref="PrefabTurretRange"/> 完全一致
+        /// （同样是 Plasma / LocalPlasma 两种类型都收），所以这里列出的最大值就是它读到的值。
+        /// </summary>
+        private static void DumpTurretPrefabs()
+        {
+            try
+            {
+                ItemProto[] items = LDB.items?.dataArray;
+                if (items == null)
+                    return;
+                var sb = new StringBuilder("[炮塔 prefab 扫描]");
+                int n = 0;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    ItemProto it = items[i];
+                    if (it == null || it.prefabDesc == null || !it.prefabDesc.isTurret)
+                        continue;
+                    ETurretType tt = it.prefabDesc.turretType;
+                    if (tt != ETurretType.Plasma && tt != ETurretType.LocalPlasma &&
+                        tt != ETurretType.Laser)
+                        continue;
+                    sb.Append(" | ").Append(it.name)
+                      .Append("(").Append(tt).Append(")")
+                      .Append(" 对地=").Append(it.prefabDesc.turretMaxAttackRange.ToString("0"))
+                      .Append(" 太空=").Append(it.prefabDesc.turretSpaceAttackRange.ToString("0"));
+                    n++;
+                }
+                Plugin.Log.LogInfo(n > 0 ? sb.ToString() : "炮塔 prefab 扫描: 一个都没扫到（LDB 未就绪？）");
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("炮塔 prefab 扫描失败: " + e.Message);
+            }
         }
 
         /// <summary>基座激光塔（对地）警戒圈。</summary>

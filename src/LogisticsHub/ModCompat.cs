@@ -27,7 +27,8 @@ namespace LogisticsHub
 
         private static bool? _genesis;
         private static bool? _orbital;
-        private static bool _logged;
+        private static bool? _loggedGenesis;
+        private static bool? _loggedOrbital;
 
         /// <summary>创世之书（ProjectGenesis）。</summary>
         public static bool HasGenesis
@@ -187,9 +188,17 @@ namespace LogisticsHub
         /// <summary>首次定下任一结论时打一行，写清「因此改用了什么」——省得靠猜。</summary>
         private static void LogState()
         {
-            if (_logged)
+            // 【0.9.60】以前 _logged 一旦置上就再也不打：如果 HasOrbitalRing 先被访问
+            // （_genesis 还是 null），日志会永远停在「创世之书=未检测」，看着像探测失败，
+            // 实际只是结论还没下来。现在改成「结论有变化就再打一行」，最多两行。
+            if (Nullable.Equals(_loggedGenesis, _genesis) &&
+                Nullable.Equals(_loggedOrbital, _orbital))
                 return;
-            _logged = true;
+            if (!_genesis.HasValue && !_orbital.HasValue)
+                return;                      // 两边都还没结论：再等等
+
+            _loggedGenesis = _genesis;
+            _loggedOrbital = _orbital;
 
             bool g = _genesis.HasValue && _genesis.Value;
             bool o = _orbital.HasValue && _orbital.Value;
@@ -213,7 +222,7 @@ namespace LogisticsHub
         private static string State(bool? v)
         {
             if (!v.HasValue)
-                return "未检测";
+                return "待定";
             return v.Value ? "有" : "无";
         }
     }

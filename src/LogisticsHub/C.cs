@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.50";
+        public const string Version = "0.9.51";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -107,6 +107,29 @@ namespace LogisticsHub
         /// 全部按同一比例长，视觉上不会有「船飘在环外面」的错位。
         /// </summary>
         public const float BodyScale = 1.18f;
+
+        /// <summary>
+        /// 【0.9.76】站体（基座 / 塔身 / 碟体）的渲染归属。
+        ///
+        /// <para>
+        /// <c>"instanced"</c> = 交回原版 GPU 实例化（<c>GPUInstancingManager</c> →
+        /// <c>BatchRenderer</c> → <c>DrawMeshInstancedIndirect</c>）。这是 <b>0.9.50 的做法</b>：
+        /// 站体由游戏统一喂光照、逐个 submesh 按自己材质的队列排序，所以
+        /// 「基座 4 座激光塔」「激光射线」「玻璃件」的位置和明暗都是对的。
+        /// </para>
+        /// <para>
+        /// <c>"self"</c> = 我们自己拿普通 <c>MeshRenderer</c> 画（0.9.63 ~ 0.9.75 的做法）。
+        /// 只在原版那条路真的画不出来时用。
+        /// </para>
+        /// <para>
+        /// <c>"auto"</c>（默认）= 先看原版这张模型有没有真的拿到实例
+        /// （<c>gpui.lodCounts / prefabDescs / objectRenderers</c> + <c>entity.modelId</c>），
+        /// 拿到就走原版（= 0.9.50 观感），拿不到才退回自绘。
+        /// 0.9.61 / 0.9.62 的「站体整块不见」正是这几张表里 <c>[673]</c> 那一格是空的，
+        /// 现在由 <see cref="StaticTables"/> 补齐；万一还有别的机型补不上，auto 会自动兜住。
+        /// </para>
+        /// </summary>
+        public static string BodyRenderMode = "auto";
 
         /// <summary>
         /// 把站体局部坐标（塔顶部分）按 <see cref="BodyScale"/> 放大，以 BodyY 为基准。
@@ -663,6 +686,14 @@ namespace LogisticsHub
         public const float TurretMetallicScale = 0.00f; // _MetallicMultiplier：0 = 纯漫反射
         public const float TurretSmoothScale = 0.55f;   // _SmoothMultiplier：留一点高光，别成塑料
         public const float TurretAlbedoScale = 1.10f;   // _AlbedoMultiplier 追加提亮
+
+        // ---- 【0.9.63】站体（基座 / 塔身 / 碟体）改由普通 MeshRenderer 画 ----
+        // 站体不再走原版 GPU 实例化（那条路径的实例矩阵 / LOD 剔除依赖开局一次性快照，
+        // 运行时注册的模型会被整块漏掉），改用普通 MeshRenderer。
+        // 【0.9.72】材质**不再套炮塔那套「提亮托底」口径**：站体体积大、能晒到太阳，
+        // 照搬炮塔的「金属度归零 + 反照率提亮 + 自发光托底」只会让它变成偏灰偏亮的塑料块，
+        // 和之前正常版本对不上。现在只关 instancing / Verta，颜色一律保持 prefab 原值。
+        // （原 BodyMetallicScale / BodySmoothScale / BodyAlbedoScale / BodyGlowFloor 已删除。）
 
         // ---- 炮塔实战参数（0.9.13 / 0.9.24 分家）----
         // 基座 4 座照「高频激光塔」：对地，射程短、伤害中等、连发快，射线是连续激光；

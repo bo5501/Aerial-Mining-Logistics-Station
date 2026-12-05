@@ -37,7 +37,10 @@ namespace LogisticsHub
     [HarmonyAfter(LDBToolPlugin.MODGUID)]
     internal static class Patch_PostProtoPreload
     {
-        private static void Prefix()
+        // 【0.9.60】Prefix → Postfix：LDBTool 是在这个方法里（不是它的补丁里）把 proto
+        // 追加进 dataArray 的，Prefix 跑在方法体之前，那时表里还没有我们的 proto。
+        // 现在改到方法体之后，配合 Protos.PreloadAll 的时序守卫，两条路都安全。
+        private static void Postfix()
         {
             try { Protos.PreloadAll(); }
             catch (Exception e) { Plugin.Log.LogError("PreloadAll 异常: " + e); }
@@ -91,6 +94,149 @@ namespace LogisticsHub
                 try { Patch_ModelArray.Ensure(); }
                 catch (Exception e) { Plugin.Log.LogWarning("Ensure modelArray 失败: " + e.Message); }
             }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.62】GPU 实例化管理器初始化前，先把本站的 prefabDesc 钉到 proto 上。
+    ///
+    /// <para>
+    /// <c>GPUInstancingManager.Init()</c>（在 <c>GameMain.Awake</c> 里只跑一次）会把
+    /// <c>modelArray[i].prefabDesc.lodCount</c> **抄成一份快照** 存进 <c>lodCounts[]</c>：
+    /// </para>
+    /// <code>
+    /// lodCounts[i] = modelArray[i].prefabDesc.lodCount;
+    /// // 之后 GetObjectRenderer() 里：
+    /// if (lodCounts[modelIndex] &lt;= 0) return null;   // 这一局里永远不会画
+    /// </code>
+    /// <para>
+    /// 我们的 prefabDesc 是运行时构造的，挂载时机取决于 proto 预加载的先后。只要快照那一刻
+    /// 还没挂上（<c>PrefabDesc.none</c> → lodCount = 0），整座站的模型在这一局里就
+    /// **永远不渲染** —— 而炮塔 / 光柱 / 光环是普通 MeshRenderer，照画不误，
+    /// 于是看到的就是「塔身碟体没了，只剩基座上四座炮塔悬在空中」。
+    /// </para>
+    /// <para>
+    /// 这里在快照之前补一次挂载（幂等）—— <b>0.9.71 起站体已经改由自带 MeshRenderer 画
+    /// （见 <see cref="StationRender"/>），但建造预览 / 蓝图残影仍然走 <c>GetPrebuildRenderer</c>，
+    /// 它也读 <c>lodCounts</c>，所以这一补必须留着</b>，否则本站的建造预览会消失。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(GPUInstancingManager), "Init")]
+    internal static class Patch_GPUInstancingInit
+    {
+        private static void Prefix()
+        {
+            try
+            {
+                PrefabDesc desc = StationPrefab.GetDesc();
+                ModelProto model = LDB.models.Select(C.ModelId);
+                if (model != null && desc != null && !ReferenceEquals(model.prefabDesc, desc))
+                {
+                    model.prefabDesc = desc;
+                    if (desc.mesh != null)
+                        model.meshBounds = desc.mesh.bounds;
+                    Plugin.Log.LogInfo("GPU 实例化初始化前补挂 prefabDesc（lodCount=" + desc.lodCount + "）");
+                }
+                Patch_ModelArray.Ensure();
+                // 这里正好在 PlanetFactory.InitPrefabDescArray() 之后（GameMain.Awake 里
+                // 399 行抄表、400 行 CreateGPUInstancing），是补静态表的第一个可靠时机。
+                StaticTables.Ensure();
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("GPU 实例化初始化前挂 prefabDesc 失败: " + e.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.73】<c>PlanetFactory.HasEnemyBuildingNear</c> 的空引用护栏。
+    ///
+    /// <para>
+    /// 这个方法（玩家点开 / 悬停建筑时 <c>PlayerAction_Inspect.GameTick</c> 每帧都调）里：
+    /// </para>
+    /// <code>
+    /// PrefabDesc prefabDesc = PlanetFactory.PrefabDescByModelIndex[local.modelIndex];
+    /// ...
+    /// ColliderData[] buildColliders = prefabDesc.buildColliders;   // ← null 就 NRE
+    /// </code>
+    /// <para>
+    /// 而 <c>PrefabDescByModelIndex</c> 是 <c>GameMain.Awake</c> 里抄的一次性快照，
+    /// 运行时注册的模型（我们的 673）那一格是 null —— 只要附近有黑雾基地（flag2 成立）
+    /// 点开本站就崩。静态表已经由 <see cref="StaticTables"/> 补上，这里是最后一道护栏：
+    /// 真拿不到 desc 时直接返回 false（当作「附近没有敌人」），不让原版解引用 null。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(PlanetFactory), "HasEnemyBuildingNear")]
+    internal static class Patch_HasEnemyBuildingNearGuard
+    {
+        private static readonly System.Collections.Generic.HashSet<int> _warned =
+            new System.Collections.Generic.HashSet<int>();
+
+        private static bool Prefix(PlanetFactory __instance, int objectId, ref bool __result)
+        {
+            try
+            {
+                if (__instance == null || objectId == 0)
+                    return true;
+
+                int modelIndex;
+                if (objectId > 0)
+                {
+                    EntityData[] pool = __instance.entityPool;
+                    if (pool == null || objectId >= pool.Length)
+                        return true;
+                    modelIndex = pool[objectId].modelIndex;
+                }
+                else
+                {
+                    int i = -objectId;
+                    PrebuildData[] pool = __instance.prebuildPool;
+                    if (pool == null || i >= pool.Length)
+                        return true;
+                    modelIndex = pool[i].modelIndex;
+                }
+
+                if (HasDesc(modelIndex))
+                    return true;
+
+                // 这一格是 null：先试着补一次表（可能刚好是本站）
+                StaticTables.Ensure();
+                if (HasDesc(modelIndex))
+                    return true;
+
+                if (modelIndex >= 0 && _warned.Add(modelIndex))
+                    Plugin.Log.LogWarning("HasEnemyBuildingNear: 模型 " + modelIndex +
+                                          " 没有 prefabDesc（运行时注册的模型常见），本次跳过判定，避免 NRE");
+                __result = false;
+                return false;
+            }
+            catch
+            {
+                return true;            // 护栏自己出错就交给原版
+            }
+        }
+
+        private static bool HasDesc(int modelIndex)
+        {
+            PrefabDesc[] table = PlanetFactory.PrefabDescByModelIndex;
+            return table != null && modelIndex >= 0 && modelIndex < table.Length &&
+                   table[modelIndex] != null;
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.73】<c>SpaceSector.Init</c> 里刚把 SkillSystem 那几张尺寸表抄完
+    /// （<c>RoughRadius/RoughWidth/BarWidth…ByModelIndex</c>），这里补上本站那一格。
+    /// 这几张表在 <c>GameMain.Awake</c> 之后才建，补得太早会拿不到数组。
+    /// </summary>
+    [HarmonyPatch(typeof(SpaceSector), "Init")]
+    internal static class Patch_SpaceSectorInitTables
+    {
+        private static void Postfix()
+        {
+            try { StaticTables.Ensure(); }
+            catch (Exception e) { Plugin.Log.LogWarning("补 SkillSystem 尺寸表失败: " + e.Message); }
         }
     }
 
@@ -244,7 +390,10 @@ namespace LogisticsHub
                 ItemProto item = Protos.FindItem();
                 if (item == null)
                 {
-                    Plugin.Log.LogError("建造栏: 找不到 ItemProto " + C.ItemId + "（LDBTool 未加入？）");
+                    // 【0.9.60】这里不是错误：StaticLoad 跑在 LDBTool 追加 proto 之前，
+                    // 表里当然还没有 8100。真正落位由 _OnOpen 里的同名逻辑补做，
+                    // 所以只记一条普通日志，别再刷红字误导玩家。
+                    Plugin.Log.LogInfo("建造栏: proto 尚未进表（LDBTool 未 Add），落位推迟到打开建造栏时");
                     return;
                 }
 
@@ -1659,12 +1808,20 @@ namespace LogisticsHub
 
         internal static void Defer(GameData g, Action vanillaCall, string what)
         {
+            // 【0.9.60】原版 GameLoader 的帧状态机会**反复**调这两个入口，之前每调一次
+            // 就覆盖 _pending 并把 _expireAt 往后推 30 秒、还打一条 Warning ——
+            // 结果是「星球迟迟不就绪」的放弃条件永远不成立，日志被同一句刷几十行。
+            // 现在：只在第一次（或换了 owner）时打日志并定截止时间，后续只更新 action。
+            bool first = _pending == null || !ReferenceEquals(_owner, g);
             _pending = vanillaCall;
             _owner = g;
-            _expireAt = Time.unscaledTime + 30f;
-            Plugin.Log.LogWarning("开局引导: localPlanet/factory 尚未就绪，" + what +
-                                 "的调用已推迟到星球加载完成后自动执行" +
-                                 "（防 BulletTime 快速加载抢跑 NRE）");
+            if (first)
+            {
+                _expireAt = Time.unscaledTime + 30f;
+                Plugin.Log.LogWarning("开局引导: localPlanet/factory 尚未就绪，" + what +
+                                      "的调用已推迟到星球加载完成后自动执行" +
+                                      "（防 BulletTime 快速加载抢跑 NRE）");
+            }
         }
 
         [HarmonyPrefix]
@@ -1849,17 +2006,22 @@ namespace LogisticsHub
             {
                 StationComponent sc = __instance.station;
                 if (sc == null || sc.storage == null || sc.storage.Length < C.MaxItemKinds)
+                {
+                    // 这一行可能是被池子复用后换成原版站了：把缩放/位置/克隆槽位还原。
+                    ControlPanelSlots.Restore(__instance, BaseSlots(__instance));
                     return true;                        // 不是本站 → 原版逻辑
+                }
 
                 if (!__instance.isTargetDataValid)
-                    return true;                        // 目标失效：让原版自己处理
-
-                UIControlPanelStorageItem[] items =
                 {
-                    __instance.storageItem0, __instance.storageItem1,
-                    __instance.storageItem2, __instance.storageItem3,
-                    __instance.storageItem4
-                };
+                    ControlPanelSlots.Restore(__instance, BaseSlots(__instance));
+                    return true;                        // 目标失效：让原版自己处理
+                }
+
+                // 【0.9.61】本站扩到 10 格（2 行 × 5 列）：矿 + 气体往往 6~10 种，
+                // 原来只有 5 格，剩下的完全看不见。
+                UIControlPanelStorageItem[] items =
+                    ControlPanelSlots.Prepare(__instance, BaseSlots(__instance));
 
                 StationStore[] storage = sc.storage;
                 int used = 0;
@@ -1873,6 +2035,8 @@ namespace LogisticsHub
                         used++;
                         continue;
                     }
+                    if (it.station != sc)
+                        it.station = sc;                // 克隆体第一次绑定时补上
                     it.index = i;
                     it.SetVisible(true);
                     it._Update();
@@ -1888,6 +2052,175 @@ namespace LogisticsHub
                 Plugin.Log.LogWarning("总控面板: 显示本站自动矿异常（回退原版显示）: " + e.Message);
                 return true;
             }
+        }
+
+        /// <summary>原版这一行写死的 5 个槽位（顺序就是 storageItem0..4）。</summary>
+        private static UIControlPanelStorageItem[] BaseSlots(UIControlPanelStationEntry e)
+        {
+            return new[]
+            {
+                e.storageItem0, e.storageItem1, e.storageItem2, e.storageItem3, e.storageItem4
+            };
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.63】总控面板：行星分组展开 / 收起（<c>SetPlanetEntryExpand</c>）会用原版行高
+    /// <b>重算整张表</b>，这里把本站那一行的额外高度补回去，否则展开一次行星分组，
+    /// 行高就退回原版、两行槽位挤成一行。
+    ///
+    /// <para>
+    /// 【0.9.74】原来这里还有一个挂在 <c>AddFilterResult</c> 上的同类补丁，用
+    /// <c>object[] __args</c> 取参数。HarmonyX 对<b>带 ref 参数</b>的方法不提供可索引的
+    /// <c>__args</c>，实机每次启动都报：
+    /// </para>
+    /// <code>
+    /// [Error : HarmonyX] Failed to patch UIControlPanelWindow::AddFilterResult:
+    ///   System.Exception: Parameter __args does not contain a valid index
+    /// </code>
+    /// <para>
+    /// 也就是说那个补丁从 0.9.63 起<b>一次都没生效过</b>。它要干的事（把本站这一行的记账高度
+    /// 补成「原版行高 + 额外一行」）已经由 <see cref="Patch_ControlPanelRowsHeal"/> 在
+    /// <c>DetermineEntryVisible</c> 之前统一兜住了 —— 那是所有行定位的唯一入口，且幂等
+    /// （少了补、多了减）。所以直接删掉，不再留一个永远失败的补丁。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(UIControlPanelWindow), "SetPlanetEntryExpand")]
+    internal static class Patch_ControlPanelRowHeightExpand
+    {
+        private static void Postfix(UIControlPanelWindow __instance)
+        {
+            try
+            {
+                System.Collections.Generic.List<ControlPanelTarget> results = ControlPanelRows.Results(__instance);
+                System.Collections.Generic.List<int> pos = ControlPanelRows.Positions(__instance);
+                if (results == null || pos == null)
+                    return;
+
+                int n = results.Count;
+                for (int i = 0; i + 1 < pos.Count && i < n; i++)
+                {
+                    if (pos[i + 1] <= pos[i])
+                        continue;                       // 收起的行：高度 0，不补
+                    int extra = ControlPanelSlots.RowExtra(__instance, results[i]);
+                    if (extra <= 0)
+                        continue;
+                    for (int j = i + 1; j < pos.Count; j++)
+                        pos[j] += extra;
+                }
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("总控面板: 展开分组后补行高失败: " + e.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 【0.9.72】行位置「自愈」：<c>DetermineEntryVisible</c> 是**所有**行定位的唯一入口
+    /// （打开面板、滚动、选中跳转、展开分组、改筛选之后都会走到它）。它开头就按
+    /// <c>resultPositions</c> 摆条目，所以只要在它之前把这一行的记账修正过来，
+    /// 不管中途是哪条路径重算过表（<c>AddFilterResult</c> / <c>SetPlanetEntryExpand</c> /
+    /// 原版自己重排），最终摆出来都是对的。
+    ///
+    /// <para>
+    /// 判据是「这一行的记账高度 <c>pos[i+1]-pos[i]</c>」：本站行应该是
+    /// <c>原版行高 + 额外一行</c>。少了就补、多了就减（幂等）。
+    /// 这正是「打开时布局冲突、点几下才正常」的兜底 —— 之前只在两个特定函数上打补丁，
+    /// 中间任何一次原版重算都会把额外高度抹掉，抹掉之后行还是 2 行高、记账却只有 1 行，
+    /// 下一行就叠上来了。
+    /// </para>
+    /// </summary>
+    [HarmonyPatch(typeof(UIControlPanelWindow), "DetermineEntryVisible")]
+    internal static class Patch_ControlPanelRowsHeal
+    {
+        private static void Prefix(UIControlPanelWindow __instance)
+        {
+            try
+            {
+                System.Collections.Generic.List<ControlPanelTarget> res =
+                    ControlPanelRows.Results(__instance);
+                System.Collections.Generic.List<int> pos = ControlPanelRows.Positions(__instance);
+                int[] hts = ControlPanelRows.Heights(__instance);
+                if (res == null || pos == null || hts == null)
+                    return;
+
+                int n = res.Count;
+                for (int i = 0; i + 1 < pos.Count && i < n; i++)
+                {
+                    if (pos[i + 1] <= pos[i])
+                        continue;                       // 收起的行：高度 0，不补
+                    int idx = (int)res[i].entryType;
+                    if (idx < 0 || idx >= hts.Length)
+                        continue;
+
+                    int want = ControlPanelSlots.RowExtra(__instance, res[i]);   // 0 = 不是本站
+                    if (want <= 0)
+                        continue;                       // 只修本站那一行，别碰原版的行
+                    int delta = pos[i + 1] - pos[i] - hts[idx];
+                    if (delta == want)
+                        continue;                       // 已经对
+
+                    int fix = want - delta;
+                    for (int j = i + 1; j < pos.Count; j++)
+                        pos[j] += fix;
+                }
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("总控面板: 行位置自愈失败: " + e.Message);
+            }
+        }
+    }
+
+    /// <summary>反射拿 <c>UIControlPanelWindow</c> 的几个私有列表（行目标 / 行位置 / 行高表）。</summary>
+    internal static class ControlPanelRows
+    {
+        private static System.Reflection.FieldInfo _fPos;
+        private static System.Reflection.FieldInfo _fRes;
+        private static System.Reflection.FieldInfo _fHts;
+        private static bool _tried;
+
+        private static void Init()
+        {
+            if (_tried)
+                return;
+            _tried = true;
+            try
+            {
+                const System.Reflection.BindingFlags F =
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                _fPos = typeof(UIControlPanelWindow).GetField("resultPositions", F);
+                _fRes = typeof(UIControlPanelWindow).GetField("results", F);
+                _fHts = typeof(UIControlPanelWindow).GetField("objectEntryPrefabHeights", F);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("总控面板: 反射取列表字段失败: " + e.Message);
+            }
+        }
+
+        internal static System.Collections.Generic.List<int> Positions(UIControlPanelWindow w)
+        {
+            Init();
+            return _fPos == null || w == null
+                ? null
+                : _fPos.GetValue(w) as System.Collections.Generic.List<int>;
+        }
+
+        internal static System.Collections.Generic.List<ControlPanelTarget> Results(UIControlPanelWindow w)
+        {
+            Init();
+            return _fRes == null || w == null
+                ? null
+                : _fRes.GetValue(w) as System.Collections.Generic.List<ControlPanelTarget>;
+        }
+
+        /// <summary>每种行类型的原版高度（<c>objectEntryPrefabHeights</c>，按 entryType 索引）。</summary>
+        internal static int[] Heights(UIControlPanelWindow w)
+        {
+            Init();
+            return _fHts == null || w == null ? null : _fHts.GetValue(w) as int[];
         }
     }
 

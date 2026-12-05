@@ -249,6 +249,248 @@ namespace LogisticsHub
             return _turretMats;
         }
 
+        // ==================== 站体（基座 / 塔身 / 碟体）的「自己画」材质 ====================
+
+        private static Material[] _bodyMats;
+
+        /// <summary>
+        /// 【0.9.63】站体用<b>普通 MeshRenderer</b> 画时用的材质。
+        ///
+        /// <para>
+        /// 站体原本走原版 GPU 实例化（<c>Graphics.DrawMeshInstancedIndirect</c>）。那条路径上
+        /// 实例矩阵 / LOD 剔除全部由游戏侧的一次性快照决定，运行时注册的模型很容易被漏掉，
+        /// 表现就是「炮塔、光柱都在，站体整块不见」（0.9.61 / 0.9.62 连续两版）。
+        /// 炮塔、光柱、护盾、流光环走的是我们自己的普通 <c>MeshRenderer</c>，一直好好的。
+        /// 所以站体也改成同一条路径 —— 能不能画出来不再取决于原版那套快照。
+        /// </para>
+        /// <para>
+        /// 材质必须从主建筑材质复制一份并改成「非实例化口径」，和 <see cref="TurretMaterials"/>
+        /// 完全同一个道理：原版建筑 shader 的实例化变体会按 <c>SV_InstanceID</c> 去
+        /// <c>_InstBuffer</c> 里取矩阵，普通 MeshRenderer 下 instanceID 恒 0 → 取到别人的数据
+        /// （整块塌到原点 / 全黑）。另外本模型没有 VertaBuffer 与动画缓冲，
+        /// <c>_ToggleVerta</c> / <c>_ToggleAnim</c> 必须显式关掉。
+        /// </para>
+        /// </summary>
+        public static Material[] BodyMaterials()
+        {
+            if (_bodyMats != null && _bodyMats.Length > 0)
+                return _bodyMats;
+
+            Material[] src = GetMaterials();
+            int n = Mathf.Min(src.Length, SubmeshMaterial.Length);
+            var list = new List<Material>(n);
+
+            for (int i = 0; i < n; i++)
+            {
+                int slot = SubmeshMaterial[i];
+                Material m = src[i] != null ? new Material(src[i]) : null;
+                if (m == null)
+                {
+                    Shader sh = Shader.Find("VF Shaders/Forward/PBR Standard") ?? Shader.Find("Standard");
+                    m = new Material(sh != null ? sh : Shader.Find("Diffuse"));
+                    if (m.HasProperty("_Color"))
+                        m.SetColor("_Color", Tints[Mathf.Clamp(slot, 0, Tints.Length - 1)]);
+                }
+
+                m.name = "hub-body-mat-" + i;
+                m.enableInstancing = false;
+
+                Shader cur = m.shader;
+                if (cur != null && cur.name.Contains("Instanced"))
+                {
+                    Shader plain = Shader.Find("VF Shaders/Forward/PBR Standard");
+                    if (plain != null)
+                        m.shader = plain;
+                }
+                // ---- 只关「本模型没有对应缓冲」的两个分支，**颜色相关的一个都不动** ----
+                // 0.9.71 在这里额外把金属度归零、反照率 ×1.10、自发光托底 0.22（抄的是炮塔那套
+                // 「阴影里也看得见」的口径），结果站体变成了没有金属高光、整体偏亮偏灰的塑料块 ——
+                // 和之前正常版本（原版实例化用的是 prefab 原材质）对不上。
+                // 站体是大体积、能晒到太阳的，不需要炮塔那种托底；保持 prefab 原值即可。
+                //   _AlbedoMultiplier  原版 1.3   （之前被改成 1.43）
+                //   _MetallicMultiplier 原版 1    （之前被改成 0）
+                //   _SmoothMultiplier  原版 1     （之前被改成 0.62）
+                //   _EmissionMultiplier 原版 0    （之前被抬到 0.22）
+                if (m.HasProperty("_ToggleVerta")) m.SetFloat("_ToggleVerta", 0f);
+                if (m.HasProperty("_ToggleAnim")) m.SetFloat("_ToggleAnim", 0f);
+
+                list.Add(m);
+            }
+
+            _bodyMats = list.ToArray();
+            // 【0.9.74】以前这里只打「最后一个材质的 shader」，而玻璃槽恰好排在最后 →
+            // 日志永远写着 shader=…PBR Standard Glass，看起来像整块站体都用了玻璃 shader。
+            // 现在按 shader 归类统计，具体哪个槽用哪个 shader 见下面的逐槽输出。
+            var shaderCount = new System.Collections.Generic.Dictionary<string, int>();
+            for (int i = 0; i < _bodyMats.Length; i++)
+            {
+                string sn = _bodyMats[i].shader != null ? _bodyMats[i].shader.name : "null";
+                int c;
+                shaderCount.TryGetValue(sn, out c);
+                shaderCount[sn] = c + 1;
+            }
+            var shaderSb = new StringBuilder();
+            foreach (var kv in shaderCount)
+                shaderSb.Append(" ").Append(kv.Key).Append("×").Append(kv.Value);
+            Plugin.Log.LogInfo("站体材质: " + _bodyMats.Length + " 个，shader:" + shaderSb +
+                               "（0.9.72：颜色与 prefab 完全一致，只关 instancing / Verta）");
+
+            // 逐槽把最终值打出来：实机如果颜色还不对，一眼能看出是「哪个倍率被改了」。
+            var sb = new StringBuilder("[站体材质]");
+            for (int i = 0; i < _bodyMats.Length; i++)
+            {
+                Material m = _bodyMats[i];
+                int slot = SubmeshMaterial[i];
+                sb.Append(" #").Append(i).Append("(slot").Append(slot).Append(")");
+                sb.Append(" shader=").Append(m.shader != null ? m.shader.name : "null");
+                if (m.HasProperty("_AlbedoMultiplier"))
+                    sb.Append(" 反照率×").Append(m.GetFloat("_AlbedoMultiplier").ToString("0.##"));
+                if (m.HasProperty("_MetallicMultiplier"))
+                    sb.Append(" 金属=").Append(m.GetFloat("_MetallicMultiplier").ToString("0.##"));
+                if (m.HasProperty("_SmoothMultiplier"))
+                    sb.Append(" 光滑=").Append(m.GetFloat("_SmoothMultiplier").ToString("0.##"));
+                if (m.HasProperty("_EmissionMultiplier"))
+                    sb.Append(" 自发光=").Append(m.GetFloat("_EmissionMultiplier").ToString("0.##"));
+                if (m.HasProperty("_Color"))
+                    sb.Append(" 色=").Append(m.GetColor("_Color"));
+            }
+            Plugin.Log.LogInfo(sb.ToString());
+            return _bodyMats;
+        }
+
+        // ==================== 站体：按渲染队列拆成「不透明 / 透明」两块 ====================
+
+        private static bool _splitDone;
+        private static Mesh _bodyOpaqueMesh;
+        private static Material[] _bodyOpaqueMats;
+        private static Mesh _bodyFxMesh;
+        private static Material[] _bodyFxMats;
+
+        /// <summary>不透明那部分（正常队列）。</summary>
+        internal static Mesh BodyOpaqueMesh() { EnsureSplit(); return _bodyOpaqueMesh; }
+        internal static Material[] BodyOpaqueMats() { EnsureSplit(); return _bodyOpaqueMats; }
+
+        /// <summary>透明那部分（玻璃 / 光柱槽）；<c>null</c> = 没有透明件。</summary>
+        internal static Mesh BodyFxMesh() { EnsureSplit(); return _bodyFxMesh; }
+        internal static Material[] BodyFxMats() { EnsureSplit(); return _bodyFxMats; }
+
+        /// <summary>
+        /// 【0.9.75】把站体网格按材质的<b>渲染队列</b>拆成两块，各挂一个 MeshRenderer。
+        ///
+        /// <para>
+        /// 原版 GPU 实例化是<b>逐个 submesh</b> 画的：
+        /// <c>Graphics.DrawMeshInstancedIndirect(mesh, submeshIndex, materials[submeshIndex], …)</c>，
+        /// 每个 submesh 按**自己材质**的队列排序 —— 玻璃 / 光柱槽
+        /// （<c>VF Shaders/Forward/PBR Standard Glass</c>，Transparent 队列 3000）
+        /// 会正常进透明队列，画在不透明物体之后、不写深度。
+        /// </para>
+        /// <para>
+        /// 0.9.63 换成<b>一个</b> MeshRenderer + <c>sharedMaterials</c> 之后，Unity 是按
+        /// <b>整个 renderer</b> 排序的（取材质 0 的队列）。于是那个透明子网格被塞进不透明队列、
+        /// 还写了深度 —— 它后面 / 里面的东西全被挡掉：基座 4 座激光塔看着发白糊掉，
+        /// 它们射出的连续激光（透明）直接被深度剔除，画面上就是「激光位置错 / 干脆没有」。
+        /// </para>
+        /// <para>
+        /// 这里把透明子网格单独拆成一个 mesh，交给另一个 MeshRenderer（<c>hub-body-fx</c>），
+        /// 让 Unity 按它自己的队列排序，恢复原版那种「透明件最后画、不挡人」。
+        /// 结果缓存，全站共用一份。
+        /// </para>
+        /// </summary>
+        private static void EnsureSplit()
+        {
+            if (_splitDone)
+                return;
+            _splitDone = true;
+
+            Mesh src = Get();
+            Material[] mats = BodyMaterials();
+            if (src == null || mats == null || mats.Length == 0)
+                return;
+
+            int n = Mathf.Min(src.subMeshCount, mats.Length);
+            _bodyOpaqueMesh = src;
+            _bodyOpaqueMats = mats;
+            if (n <= 1)
+                return;
+
+            var opaque = new List<int>(n);
+            var trans = new List<int>(2);
+            for (int i = 0; i < n; i++)
+            {
+                Material m = mats[i];
+                if (m != null && m.renderQueue >= 2500)
+                    trans.Add(i);            // Transparent 起
+                else
+                    opaque.Add(i);
+            }
+            if (trans.Count == 0 || opaque.Count == 0)
+                return;                      // 全不透明 / 全透明 → 不用拆
+
+            try
+            {
+                Mesh opq = ExtractSubMeshes(src, opaque, "hub-body-opaque");
+                Mesh fx = ExtractSubMeshes(src, trans, "hub-body-fx");
+                if (opq == null || fx == null)
+                    return;
+
+                var om = new Material[opaque.Count];
+                for (int i = 0; i < opaque.Count; i++)
+                    om[i] = mats[opaque[i]];
+                var tm = new Material[trans.Count];
+                for (int i = 0; i < trans.Count; i++)
+                    tm[i] = mats[trans[i]];
+
+                _bodyOpaqueMesh = opq;
+                _bodyOpaqueMats = om;
+                _bodyFxMesh = fx;
+                _bodyFxMats = tm;
+
+                var sb = new StringBuilder("站体拆分: 不透明 " + opaque.Count + " 个 submesh（");
+                for (int i = 0; i < opaque.Count; i++)
+                    sb.Append(i == 0 ? "" : ",").Append(opaque[i]);
+                sb.Append("）→ hub-body ｜ 透明 ").Append(trans.Count).Append(" 个（");
+                for (int i = 0; i < trans.Count; i++)
+                    sb.Append(i == 0 ? "" : ",").Append(trans[i]);
+                sb.Append("）→ hub-body-fx（队列 ")
+                  .Append(fx != null && tm.Length > 0 ? tm[0].renderQueue : 0)
+                  .Append("，否则它会挡住基座的激光射线）");
+                Plugin.Log.LogInfo(sb.ToString());
+            }
+            catch (Exception e)
+            {
+                // 拆失败就退回「一整块」——外观可能仍被透明件挡，但至少不会崩。
+                _bodyOpaqueMesh = src;
+                _bodyOpaqueMats = mats;
+                _bodyFxMesh = null;
+                _bodyFxMats = null;
+                Plugin.Log.LogWarning("站体拆分失败（透明件会挡激光）: " + e.Message);
+            }
+        }
+
+        /// <summary>从 <paramref name="src"/> 里抽出指定的几个 submesh，合成一个新网格。</summary>
+        private static Mesh ExtractSubMeshes(Mesh src, List<int> subs, string name)
+        {
+            if (src == null || subs == null || subs.Count == 0)
+                return null;
+
+            Vector3[] verts = src.vertices;
+            Vector3[] norms = src.normals;
+            Vector2[] uvs = src.uv;
+
+            var m = new Mesh { name = name };
+            m.indexFormat = verts.Length > 65000 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+            m.SetVertices(verts);
+            if (norms != null && norms.Length == verts.Length)
+                m.SetNormals(norms);
+            if (uvs != null && uvs.Length == verts.Length)
+                m.SetUVs(0, uvs);
+            m.subMeshCount = subs.Count;
+            for (int k = 0; k < subs.Count; k++)
+                m.SetTriangles(src.GetTriangles(subs[k]), k, false);
+            m.RecalculateBounds();
+            return m;
+        }
+
         /// <summary>
         /// 炮塔专用材质调校（0.9.21 重做）。
         ///

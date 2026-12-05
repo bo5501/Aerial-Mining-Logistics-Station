@@ -26,12 +26,19 @@ namespace LogisticsHub
         /// <summary>材质模板兜底 prefab（原版能量枢纽，材质语义最接近「带自发光的机械体」）。</summary>
         public const string FallbackPrefabPath = "Entities/Prefabs/energy-exchanger";
 
+        /// <summary>已经构造好的 desc（不会触发构造，供静态表补齐用）。</summary>
+        internal static PrefabDesc Current
+        {
+            get { return _desc; }
+        }
+
         public static PrefabDesc GetDesc()
         {
             if (_desc != null)
             {
                 if (!StationMesh.HasTemplate)
                     TryRetryMaterials();
+                StaticTables.Ensure();
                 return _desc;
             }
 
@@ -135,6 +142,11 @@ namespace LogisticsHub
                                " buildCollider=" + (_desc.hasBuildCollider ? "有" : "无") +
                                "(半宽 " + _desc.buildCollider.ext.x.ToString("F2") + "m 高 " + (_desc.buildCollider.ext.y * 2f).ToString("F2") + "m)" +
                                " buildColliders=" + (_desc.buildColliders == null ? 0 : _desc.buildColliders.Length));
+
+            // 【0.9.73】原版那几张「按模型 id 索引」的静态表是开局抄的一份快照，
+            // 我们这张 desc 常常晚于它 —— 不补的话 [673] 永久是 null，
+            // HasEnemyBuildingNear 等处一解引用就 NRE（0.9.72 实机报错）。
+            StaticTables.Ensure();
             return _desc;
         }
 

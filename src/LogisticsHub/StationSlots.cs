@@ -273,6 +273,11 @@ namespace LogisticsHub
             {
                 Plugin.Log.LogWarning("卡槽巡检失败: " + e.Message);
             }
+            // 【0.9.73】读档 / 进星球时再补一次静态索引表（幂等）。
+            // 原版 HasEnemyBuildingNear 等直接解引用 PrefabDescByModelIndex[modelIndex]，
+            // 我们那一格是 null 就会在「点开建筑 + 附近有黑雾基地」时崩。
+            try { StaticTables.Ensure(); }
+            catch (Exception e) { Plugin.Log.LogWarning("补静态表失败: " + e.Message); }
         }
     }
 

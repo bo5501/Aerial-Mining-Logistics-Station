@@ -196,8 +196,8 @@ namespace LogisticsHub
         private class OreRow
         {
             public RectTransform Root;
-            public RawImage Icon;
-            /// <summary>当前图标对应的物品 id：没变就不重设 texture/uvRect（两者都会重建网格）。</summary>
+            public Image Icon;
+            /// <summary>当前图标对应的物品 id：没变就不重设 sprite（换 sprite 会重建网格）。</summary>
             public int IconItem;
             public Text Name;
             /// <summary>储量列（海洋 = 取之不尽）。</summary>
@@ -748,16 +748,18 @@ namespace LogisticsHub
                 rb.raycastTarget = false;
             }
 
-            // 【0.9.26】资源图标用原版 iconSet 图集 + RawImage。
+            // 【0.9.61】资源图标改用物品自己的 iconSprite（Image）。
             //
-            // 为什么不用 `Image.sprite = item.iconSprite`：
-            //   · `iconSprite.texture` 是单张 80×80、**没有 mipmap** 的图标，
-            //     塞进 20 多像素的行里相当于缩到 1/3.6，UI 采样直接走样，
-            //     远看就是一块颜色斑 —— 用户 0.9.25 截图反馈的正是这个；
-            //   · 原版自己在小尺寸处（UIStorageGrid / UIItemPicker）从不直接画 iconSprite，
-            //     而是 `iconImage.texture = GameMain.iconSet.texture` + 索引取格子。
-            //     `IconSet.texture` 是 2000×2000、**带 mipchain** 的 25×25 图集，
-            //     缩小时走 mip 过滤，图标轮廓干净得多。
+            // 0.9.26~0.9.60 走的是「GameMain.iconSet 图集 + RawImage.uvRect」：
+            // 按 itemIconIndex[itemId] 算 25×25 格里的 UV 再画。这在新版游戏里会
+            // 画成**纯白方块** —— 图集是 `Graphics.CopyTexture` 从
+            // `iconSprite.texture` 拷 80×80 拼出来的，一旦 sprite 被打进 SpriteAtlas
+            // （新版把 Icons/ 全 pack 了），`sprite.texture` 就是整张图集页，
+            // 拷到的永远是页角那一块（空白）→ 每格都是白。
+            //
+            // 原版自己的小图标（总控面板 UIControlPanelStorageItem、物品拾取器）
+            // 都是 `Image.sprite = itemProto.iconSprite` —— 由 Unity 按 sprite 的
+            // textureRect 取样，packed/不 packed 都对。这里照做。
             RectTransform ib = Node(rt, "ic-bg", 0f, (RowPitch - 26f) * 0.5f, 26f, 26f);
             var ibi = ib.gameObject.AddComponent<Image>();
             ibi.sprite = White();
@@ -765,7 +767,8 @@ namespace LogisticsHub
             ibi.raycastTarget = false;
 
             RectTransform ic = Node(ib, "ic", 1f, 1f, 24f, 24f);
-            row.Icon = ic.gameObject.AddComponent<RawImage>();
+            row.Icon = ic.gameObject.AddComponent<Image>();
+            row.Icon.preserveAspect = true;
             row.Icon.raycastTarget = false;
             row.Icon.enabled = false;
 
@@ -795,55 +798,52 @@ namespace LogisticsHub
         }
 
         /// <summary>
-        /// 资源图标：从原版 <c>GameMain.iconSet</c>（2000×2000、25×25 格、带 mipchain）
-        /// 按 <c>itemIconIndex[itemId]</c> 取一格画到 RawImage 上。
+        /// 资源图标：直接画物品自己的 <c>iconSprite</c>（<see cref="Image"/>）。
         ///
-        /// 这是原版 UI 在小尺寸处的通用做法（`UIStorageGrid` / `UIItemPicker` 都是
-        /// `iconImage.texture = GameMain.iconSet.texture` + 索引）。
-        /// 直接用 `Image.sprite = item.iconSprite` 虽然 tooltip 里没问题，但那是一张
-        /// **没有 mipmap 的 80×80** 图，缩到 20 多像素会严重走样 —— 实机就是一块色斑。
+        /// <para>
+        /// 【0.9.61】0.9.26~0.9.60 走的是 iconSet 图集 + <c>RawImage.uvRect</c>，
+        /// 新版游戏里会画成**纯白方块**：图集是用 <c>Graphics.CopyTexture</c> 从
+        /// <c>iconSprite.texture</c> 拷 80×80 拼的，而新版把 Icons/ 打进 SpriteAtlas 之后
+        /// <c>sprite.texture</c> 是整张图集页 —— 拷进格子的永远是页角（空白），
+        /// 于是每一格都是白的。原版自己的小图标（总控面板 / 物品拾取器）都是
+        /// <c>Image.sprite = itemProto.iconSprite</c>，交给 Unity 按 sprite 的
+        /// <c>textureRect</c> 取样，packed 与否都对，这里照做。
+        /// </para>
+        /// <para>
+        /// 每次都比对 sprite 引用：原版重载存档 / 切场景会重建图标资源，
+        /// 旧的 sprite 被销毁后 <c>!=</c> 会成立（Unity 的假 null），自动重设一次，
+        /// 不会像只比 itemId 那样把「已失效的图」一直挂在面板上。
+        /// </para>
         /// </summary>
         private void SetOreIcon(OreRow row, ItemProto proto, int itemId)
         {
-            IconSet set = GameMain.iconSet;
-            if (set == null || set.texture == null || set.itemIconIndex == null ||
-                itemId <= 0 || itemId >= set.itemIconIndex.Length)
+            Sprite sp = proto != null ? proto.iconSprite : null;
+            if (sp == null)
             {
-                row.Icon.enabled = false;
+                // 没有图标（自定义 proto 常见）：宁可不画，也不要留白框。
+                if (row.Icon.enabled)
+                    row.Icon.enabled = false;
                 row.IconItem = 0;
                 return;
             }
 
-            int idx = (int)set.itemIconIndex[itemId];
-            if (idx <= 0)
-            {
-                // 这个物品没有图标（原版的自定义 proto 常见）：宁可不画，也不要留白框。
-                row.Icon.enabled = false;
-                row.IconItem = 0;
+            if (row.IconItem == itemId && row.Icon.enabled && row.Icon.sprite == sp)
                 return;
-            }
 
-            if (row.IconItem == itemId && row.Icon.enabled)
-                return;
             row.IconItem = itemId;
-
-            // 图集 25×25 格；常量直接写死，避免跨版本改 const 名后编译不过。
-            const int axis = 25;
-            const float cell = 1f / axis;
-            int cx = idx % axis;
-            int cy = idx / axis;
-
-            row.Icon.texture = set.texture;
-            row.Icon.uvRect = new Rect(cx * cell, cy * cell, cell, cell);
+            row.Icon.sprite = sp;
             row.Icon.enabled = true;
 
             if (!_iconLogged)
             {
                 _iconLogged = true;
-                Plugin.Log.LogInfo("资源图标: 改用原版 iconSet 图集（itemIconIndex + uvRect，" +
-                                   "2000² 带 mip，缩小不再糊成色块） 示例 " +
+                Texture tex = sp.texture;
+                Plugin.Log.LogInfo("资源图标: 改用物品 iconSprite（Image + textureRect） 示例 " +
                                    (proto != null ? proto.name : ("#" + itemId)) +
-                                   " idx=" + idx + " 格=(" + cx + "," + cy + ")");
+                                   " sprite=" + sp.name +
+                                   " rect=" + sp.textureRect.width + "x" + sp.textureRect.height +
+                                   " tex=" + (tex != null ? tex.name + " " + tex.width + "²" : "空") +
+                                   " packed=" + (sp.packed ? "是" : "否"));
             }
         }
 

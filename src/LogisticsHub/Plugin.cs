@@ -102,6 +102,9 @@ namespace LogisticsHub
         /// </summary>
         public static bool PanelExpandRows = true;
 
+        /// <summary>【0.9.76】站体渲染路线：auto（默认）/ instanced（= 0.9.50）/ self（自绘）。</summary>
+        public static string BodyRenderMode = "auto";
+
         private static Harmony _harmony;
         private static bool _iconApplied;
 
@@ -310,6 +313,33 @@ namespace LogisticsHub
                 EmpSweepDegPerSec = C.EmpSweepDegPerSec;
                 EmpEnergyMw = C.EmpEnergyMw;
                 Log.LogWarning("读取电磁波干扰带配置失败（按默认值处理）: " + e.Message);
+            }
+
+            try
+            {
+                BodyRenderMode = Config.Bind("Body", "RenderMode", "auto",
+                    "站体（基座 / 塔身 / 碟体）由谁来画。\n" +
+                    "auto（默认）= 先交给原版 GPU 实例化（和 0.9.50 一样），" +
+                    "只有当原版这条路真的没挂上实例时才自己画，保证站体不会整块不见。\n" +
+                    "instanced = 强制交回原版（= 0.9.50 的观感：光照、逐 submesh 排序、" +
+                    "透明件遮挡全部由游戏负责，基座 4 座激光塔和激光射线的位置最准）。\n" +
+                    "self = 强制自己画（0.9.63~0.9.75 的做法）。原版那条路出问题时的退路。\n" +
+                    "改完需要重新载入存档（站体在进档时创建）。").Value;
+                if (BodyRenderMode != null)
+                    BodyRenderMode = BodyRenderMode.Trim().ToLowerInvariant();
+                if (BodyRenderMode != "auto" && BodyRenderMode != "instanced" && BodyRenderMode != "self")
+                {
+                    Log.LogWarning("Body/RenderMode 填了不认识的值（" + BodyRenderMode +
+                                   "），按 auto 处理。可选：auto / instanced / self");
+                    BodyRenderMode = "auto";
+                }
+                C.BodyRenderMode = BodyRenderMode;
+            }
+            catch (Exception e)
+            {
+                BodyRenderMode = "auto";
+                C.BodyRenderMode = "auto";
+                Log.LogWarning("读取站体渲染路线失败（按 auto 处理）: " + e.Message);
             }
 
             try
