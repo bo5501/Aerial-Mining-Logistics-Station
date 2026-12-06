@@ -1784,12 +1784,14 @@ namespace LogisticsHub
         // ================= 原版「磁化电浆炮」的弹丸 =================
 
         /// <summary>
-        /// 【0.9.26 / 0.9.38】电浆炮的伤害倍率 = 原版「能量武器伤害」升级（每级 +10%），
+        /// 【0.9.26 / 0.9.38】电浆炮的伤害倍率 = 原版「能量武器伤害」升级，
         /// 倍率一变就打一行日志。
         ///
         /// 数值上它和激光塔走的是同一个 <see cref="MiningTech.EnergyWeaponMul"/>（见 Combat
         /// 里的 dmg 计算），打日志只是让玩家能在 BepInEx 里核对「升了一级，电浆确实涨了」，
         /// 面板那行 `电浆1170` 也是同一个数。
+        /// 0.9.55 起这条科技的加成是阶梯的（Lv1~2 +10%、Lv3 +20%、Lv4~5 +30%、Lv6+ 每级 +20%），
+        /// 所以日志写「本级 +X%」而不是「每级 +X%」。
         /// </summary>
         private void LogPlasmaDamage(int dmg)
         {
@@ -1800,7 +1802,7 @@ namespace LogisticsHub
             Plugin.Log.LogInfo("电浆炮: 能量武器 科技 Lv" + MiningTech.EnergyTechLevel +
                                " ×" + m.ToString("0.00") +
                                " → 塔顶单发 " + dmg + " 伤害（与激光塔同吃原版「能量武器伤害」升级，" +
-                               "每级 +" + (MiningTech.EnergyTechStep * 100f).ToString("0.#") + "%）");
+                               "本级 +" + (MiningTech.EnergyTechStep * 100f).ToString("0.#") + "%）");
         }
 
         /// <summary>塔顶电浆炮一次开火的结果。</summary>

@@ -1660,7 +1660,8 @@ namespace LogisticsHub
                 "The fuel-rod reactor in slot 10 scales with it too: 100 MW base, " +
                 "+200 MW for every 3 levels. " +
                 "Turret damage follows the vanilla Energy Weapon Damage upgrade instead " +
-                "(+10% per level, laser turrets and plasma cannons alike).",
+                "(+10% / +10% / +20% / +30% / +30% for Lv1-5, +20% per level from Lv6 on; " +
+                "laser turrets and plasma cannons alike).",
                 "解锁「空中采矿机物流运输站」。\n" +
                 "站体钻孔同时继承「矿物利用」升级：该升级每提升一级，" +
                 "站体采矿 +1 台（1 台 = 原版大型采矿机拉到 300% 的产出），" +
@@ -1668,7 +1669,8 @@ namespace LogisticsHub
                 "以及地热能量转换 +15%（底座打洞取到的地热发电量，最高 ×4）。\n" +
                 "左列第 10 格的燃料棒核电也跟着这条科技长：基础 100 MW，每满 3 级 +200 MW。\n" +
                 "炮塔伤害不跟这条科技走：基座激光塔与塔顶电浆炮都吃原版" +
-                "「升级 → 能量武器伤害」（每级 +10%，与原版炮塔同一口径）。");
+                "「升级 → 能量武器伤害」—— 该升级是阶梯加成：Lv1 +10%、Lv2 +10%、Lv3 +20%、" +
+                "Lv4 +30%、Lv5 +30%、Lv6 起每级 +20%（与原版炮塔同一口径）。");
             ProtoRegistry.RegisterString(C.LTechConclusion,
                 "The drill under the hub reads the crust like a book.",
                 "枢纽底下的钻孔，把地壳读成一本书。");

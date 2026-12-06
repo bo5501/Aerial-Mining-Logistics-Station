@@ -1578,14 +1578,16 @@ namespace LogisticsHub
                 // 少乘一层就会出现「面板写 640、实打 1280」的对不上。
                 int dmgLaser = Mathf.RoundToInt(C.TurretDamage * MiningTech.EnergyWeaponMul * Plugin.DamageMul);
                 int dmgPlasma = Mathf.RoundToInt(C.TurretDamageSpace * MiningTech.EnergyWeaponMul * Plugin.DamageMul);
-                // 【0.9.56】左格从「能量+180%」改成「能量 Lv18」——
-                // 玩家要的是「检测科技等级是多少」，等级和升级页上的数字能直接对上；
-                // 百分比 = 等级 × 10%，由等级推得出来，不必两个都占宽度
-                // （左格只有 124.8 px，「能量 Lv18」实测约 76 px，升到 Lv100 也不顶边）。
-                // 等级本身就是从 energyDamageScale 反推的（见 MiningTech.EnergyTechLevel），
-                // 所以它和右格的单发伤害永远同步，不会出现「等级涨了伤害没涨」。
+                // 【0.9.55】左格写「能量 Lv3 +40%」——
+                // 等级和百分比必须同时出现：玩家反馈的就是「Lv3 却是 +60%」，
+                // 只写等级看不出加成对不对，只写百分比又对不上升级页的级数。
+                // 两者现在同源（MiningTech：等级查表得百分比），所以永远一致。
+                // 宽度：左格 0.30 × 行宽 ≈ 124.8 px，17 px 字号下「能量 Lv3 +40%」实测约 103 px；
+                // 百分比到四位数（Lv50 起）会顶到 130 px，那时只写等级（升级页照样能对上）。
                 int eLv = MiningTech.EnergyTechLevel;
-                SetTxt(_weapon, "能量 Lv" + eLv);
+                SetTxt(_weapon, wpct < 1000
+                    ? "能量 Lv" + eLv + " +" + wpct + "%"
+                    : "能量 Lv" + eLv);
                 // 0.9.46：基座激光也开始吃站内电量（0.9.61 起 18 MJ/发），所以「每发耗电」
                 // 不再只有电浆弹一个数 —— 改成「伤害/耗电」成对写，两条线各自的账一眼能对上：
                 //   激光1040/18MJ · 电浆3600/20MJ

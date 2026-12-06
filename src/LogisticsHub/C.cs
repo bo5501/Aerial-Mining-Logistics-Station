@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.54";
+        public const string Version = "0.9.55";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -1059,6 +1059,30 @@ namespace LogisticsHub
         /// 每级等于：采矿速度 +10%、每次作业消耗 -6%（连乘 0.94^Lv）。
         /// </summary>
         public const int MineralTechId = 3606;
+
+        /// <summary>
+        /// 【0.9.55】原版「升级 → 能量武器伤害」的**每级加成表**（下标 0 = Lv1）。
+        ///
+        /// 这条科技不是「每级 +10%」的等额累加，原版给的是阶梯值：
+        /// <code>
+        ///   Lv1 +10%（合计 110%）
+        ///   Lv2 +10%（合计 120%）
+        ///   Lv3 +20%（合计 140%）
+        ///   Lv4 +30%（合计 170%）
+        ///   Lv5 +30%（合计 200%）
+        ///   Lv6 及以后 每级 +20%（220% / 240% / …）
+        /// </code>
+        /// 0.9.38~0.9.54 本站直接拿存档累计值 <c>history.energyDamageScale</c> 当倍率、
+        /// 再用「(倍率 − 1) ÷ 每级加成」反推等级 —— 那套算法只在「每级等额」时成立，
+        /// 遇到这条阶梯科技就会两头都错：面板写的等级和升级页对不上，
+        /// 面板/实际伤害的百分比也不符合上表（玩家实测 Lv3 却是 +60%）。
+        ///
+        /// 现在等级和加成**都按这张表算**：等级决定加成，加成反推等级，
+        /// 面板上的「能量 Lv N +X%」和打出去的伤害永远同一个数。
+        /// 存档累计值只保留做交叉校验（倍率与表对不上时写一行警告，见 MiningTech）。
+        /// </summary>
+        public static readonly float[] EnergyWeaponSteps = { 0.10f, 0.10f, 0.20f, 0.30f, 0.30f, 0.20f };
+
         /// <summary>兜底公式用的每级系数（正常路径读存档，不经过这里）。</summary>
         public const float MineTechSpeedPer = 0.10f;
         public const float MineTechCostPer = 0.06f;

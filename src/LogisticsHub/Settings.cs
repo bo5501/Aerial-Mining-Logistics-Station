@@ -197,7 +197,8 @@ namespace LogisticsHub
                 "【伤害总倍率】默认 1.0，基座激光与塔顶电浆都乘这一条。\n" +
                 "基础值：激光单发 " + Def.TurretDamage + " / 间隔 " + Fmt(Def.TurretFireInterval) +
                 "s，电浆单发 " + Def.TurretDamageSpace + " / 间隔 " + Fmt(Def.TurretFireIntervalSpace) +
-                "s，\n再乘原版「能量武器伤害」升级倍率（每级 +10%）。\n" +
+                "s，\n再乘原版「能量武器伤害」升级倍率（阶梯：Lv1~2 各 +10%、Lv3 +20%、\n" +
+                "Lv4~5 各 +30%、Lv6 起每级 +20%）。\n" +
                 "填 2.0 = 在这之上再翻倍。只影响伤害，不改每发耗电。");
 
             C.TurretDamage = Int(c, S, "LaserDamage", Def.TurretDamage, 0, 1000000,
