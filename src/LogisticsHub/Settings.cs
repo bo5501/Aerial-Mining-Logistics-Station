@@ -108,6 +108,23 @@ namespace LogisticsHub
                 "填 2 = 全部产量翻倍（不额外耗电）；填 0.5 = 减半。\n" +
                 "想「轻松一点」建议调这里，而不是改台数 —— 台数会连带改变耗电和面板读数。");
 
+            C.MinePerKindFull = Bool(c, S, "PerKindFullSpeed", Def.MinePerKindFull,
+                "【多种矿物分配】默认开启。\n" +
+                "开启 = 每种矿物都按全额速度采集：面板「每秒 N 个」是每种各自的额度，\n" +
+                "10 种矿就是每种都跑满 N 个/s，总产出 = N × 种数，额度互不挤占\n" +
+                "（某种矿满仓也只影响它自己，其它矿照常满速）。\n" +
+                "关闭 = 总量平分（0.9.55 及以前的老行为）：N 个/s 摊给所有种类，\n" +
+                "每种只能拿到 N ÷ 种数。\n" +
+                "注意：开启后采矿耗电也会随种数增长（比例见下一项 KindPowerPercent）。");
+
+            C.KindPowerPercent = Float(c, S, "KindPowerPercent", Def.KindPowerPercent, 0f, 100f,
+                "【每种吃满的耗电比例】单位：%，默认 " + Fmt(Def.KindPowerPercent) + "。\n" +
+                "「PerKindFullSpeed 开启」时采矿耗电随种数增长的比例，\n" +
+                "总耗电 = 单种耗电 × (1 + (种数−1) × 本项÷100)：\n" +
+                "30 = 默认档（13 种 ≈ 单种 × 4.6 倍）；100 = 完全对齐产出（单种 × 种数）；\n" +
+                "0 = 不加电（0.9.56 的行为）。\n" +
+                "电力跟不上时采矿会按供电比例自动限速，面板标「限流」。");
+
             C.GeoMineBoostMax = Float(c, S, "GeoBoostMax", Def.GeoMineBoostMax, 1f, 20f,
                 "【地热加成上限】默认 ×" + Fmt(Def.GeoMineBoostMax) + "。\n" +
                 "站址地热强度越高，钻孔采矿越快，最多快到这个倍数（强度 3.0 的熔岩区拉满）。\n" +
@@ -521,6 +538,8 @@ namespace LogisticsHub
             public static readonly int MineMachineBase = C.MineMachineBase;
             public static readonly int MineMachinePerTechLevel = C.MineMachinePerTechLevel;
             public static readonly float MineBaseVeinPerSec = C.MineBaseVeinPerSec;
+            public static readonly bool MinePerKindFull = C.MinePerKindFull;
+            public static readonly float KindPowerPercent = C.KindPowerPercent;
             public static readonly float GeoMineBoostMax = C.GeoMineBoostMax;
             public static readonly float MinePowerMw = C.MineMachinePowerMw;
             public static readonly int AutoCapBase = C.AutoCapBase;

@@ -97,6 +97,8 @@ Dyson Sphere Program/BepInEx/config/com.psd.logisticshub.cfg
 | 分组 | 参数 | 默认 | 作用 |
 |---|---|---|---|
 | Mining | `VeinPerSec` | 1.0 | 单矿脉产量（个/秒）。填 2 = 全部产量翻倍，**不额外耗电** |
+| Mining | `PerKindFullSpeed` | 开 | 多种矿物分配：开 = 每种都跑满速（10 种 = 每种都有全额额度）；关 = 总量平分 |
+| Mining | `KindPowerPercent` | 30 | 每种吃满时的耗电增收：每多一种矿 +30% 电；100 = 完全对齐产出，0 = 不加电 |
 | Mining | `PowerPerMachineMw` | 26.46 | 每台矿机耗电（MW）。后期嫌吃电就调小，0 = 不耗电 |
 | Mining | `MachinesBase` / `MachinesPerTechLevel` | 3 / 1 | 基础矿机台数 / 矿物利用每级加几台 |
 | Mining | `Radius` | 40 | 采矿半径（米），调大能吃到更多矿脉 |

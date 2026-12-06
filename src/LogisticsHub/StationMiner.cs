@@ -29,6 +29,8 @@ namespace LogisticsHub
         private static bool _failed;
         /// <summary>0.9.27：采矿基准（原版矿机 → 本站 12 条）只打一次日志。</summary>
         private static bool _baseLogged;
+        /// <summary>耗电基准日志（每游戏进程一次，挪到首轮 MineMixed 之后打）。</summary>
+        private static bool _powerLogged;
         /// <summary>0.9.28：扫描到的原版采矿机（minerPeriod 最小的一台），null = 还没扫到。</summary>
         private static ItemProto _minerProto;
         /// <summary>
@@ -46,6 +48,13 @@ namespace LogisticsHub
         private static readonly Dictionary<long, bool> _idle = new Dictionary<long, bool>();
         /// <summary>【0.9.80】已经报过「某种矿没卡槽」的站（实体号），每站只报一次。</summary>
         private static readonly HashSet<int> _noSlot = new HashSet<int>();
+
+        /// <summary>
+        /// 【0.9.57】上一周期参与分配的「矿种 + 海洋」数。
+        /// 每种吃满模式下采矿耗电要 × 这个数（产出翻几倍、耗电同倍）；
+        /// MineMixed 每周期刷新，首周期之前查不到 → 耗电按 1 种算。
+        /// </summary>
+        private static readonly Dictionary<long, int> _kinds = new Dictionary<long, int>();
 
         /// <summary>物品名（拿不到 proto 就退回 #id），只用于诊断日志。</summary>
         private static string ItemNameOf(int itemId)
@@ -110,14 +119,17 @@ namespace LogisticsHub
                 if (!_baseLogged)
                 {
                     _baseLogged = true;
-                    Plugin.Log.LogInfo("采矿基准（钉死）: 每矿脉 " + perVein.ToString("0.###") +
-                                       " 个/s × " + C.MineBaseVeins + " 条 × " +
-                                       C.MineMachineSpeed.ToString("0") + "（原版滑条上限）= 1 台 " +
-                                       (perVein * C.MineBaseVeins * C.MineMachineSpeed).ToString("0.#") +
-                                       " 个/s；本站 " + machines + " 台（基准 " + C.MineMachineBase +
-                                       " + 矿物利用每级 " + C.MineMachinePerTechLevel + "）= " +
-                                       (perVein * C.MineBaseVeins * C.MineMachineSpeed * machines)
-                                       .ToString("0.#") + " 个/s。不随 mod 变化。");
+                Plugin.Log.LogInfo("采矿基准（钉死）: 每矿脉 " + perVein.ToString("0.###") +
+                                   " 个/s × " + C.MineBaseVeins + " 条 × " +
+                                   C.MineMachineSpeed.ToString("0") + "（原版滑条上限）= 1 台 " +
+                                   (perVein * C.MineBaseVeins * C.MineMachineSpeed).ToString("0.#") +
+                                   " 个/s；本站 " + machines + " 台（基准 " + C.MineMachineBase +
+                                   " + 矿物利用每级 " + C.MineMachinePerTechLevel + "）= " +
+                                   (perVein * C.MineBaseVeins * C.MineMachineSpeed * machines)
+                                   .ToString("0.#") + " 个/s。不随 mod 变化。分配模式: " +
+                                   (C.MinePerKindFull
+                                       ? "每种吃满（面板每秒额度是每种各自的，总产出 = 额度 × 种数）"
+                                       : "总量平分（总产出 = 面板每秒额度，每种拿额度 ÷ 种数）"));
 
                     // 对照：游戏里当前最快的固体矿机（装创世之书会变成 2 个/s·矿脉）。
                     ItemProto mp = VanillaMinerProto();
@@ -137,16 +149,28 @@ namespace LogisticsHub
                         Plugin.Log.LogInfo("游戏内最快固体矿机: 暂时扫不到（prefabDesc 未就绪或本存档没有固体矿机），" +
                                            "本站仍按设计值 1 个/s·矿脉 产出。");
                     }
-
-                    Plugin.Log.LogInfo("采矿耗电: " + machines + " 台 × " +
-                                       Plugin.MinePowerMw.ToString("0.##") + " MW × 地热场地 " +
-                                       MineGeoFactor(sc.entityId, StationKey.Planet(key)).ToString("0.00") + " = " +
-                                       MiningPowerMw(sc.entityId, StationKey.Planet(key)).ToString("0.#") +
-                                       " MW（从站内电池扣，电网/地热/核电往同一个池子灌）");
+                    // 耗电基准 0.9.57 起挪到 MineMixed 之后打（那时种类数才刷新）。
                 }
 
                 int got = MineMixed(factory, sc, list, cap);
                 _idle[key] = got == 0;
+
+                // 【0.9.57】耗电基准挪到 MineMixed 之后打：种类数这轮刚刷新，
+                // 每种吃满模式下这里才能打出「× N 种」的真实功率。
+                if (!_powerLogged)
+                {
+                    _powerLogged = true;
+                    int pid = StationKey.Planet(key);
+                    Plugin.Log.LogInfo("采矿耗电: " + machines + " 台 × " +
+                                       Plugin.MinePowerMw.ToString("0.##") + " MW × 地热场地 " +
+                                       MineGeoFactor(sc.entityId, pid).ToString("0.00") +
+                                       (C.MinePerKindFull
+                                           ? " × " + KindCount(sc.entityId, pid) + " 种（每种吃满 ×" +
+                                             KindPowerFactor(sc.entityId, pid).ToString("0.##") + "）"
+                                           : "") +
+                                       " = " + MiningPowerMw(sc.entityId, pid).ToString("0.#") +
+                                       " MW（从站内电池扣，电网/地热/核电往同一个池子灌）");
+                }
             }
             catch (System.Exception e)
             {
@@ -232,6 +256,8 @@ namespace LogisticsHub
         /// （0.9.26 之前面板自己拿 C.MinePerCycle 算，基准一换就会显示与实际不符）。
         ///
         /// 【0.9.49】口径 = 台数 × 一台机（12 条矿脉 × 原版 300%）× 地热场地系数 × 供电比例。
+        /// 【0.9.56】这个数是「每种矿物」的额度上限：MinePerKindFull（默认）时每种都拿满
+        /// 这么多，总产出 = 本值 × 种数；平分模式（false）时总量 = 本值，每种拿 1/N。
         /// </summary>
         internal static int CycleCap(int entityId, int planetId = -1)
         {
@@ -287,7 +313,30 @@ namespace LogisticsHub
         /// <summary>当前台数下的采矿功率（MW），从站内电池扣。</summary>
         internal static float MiningPowerMw(int entityId, int planetId = -1)
         {
-            return MachinePowerMwMax() * MineGeoFactor(entityId, planetId);
+            return MachinePowerMwMax() * MineGeoFactor(entityId, planetId) * KindPowerFactor(entityId, planetId);
+        }
+
+        /// <summary>
+        /// 【0.9.57】每种吃满模式的耗电系数：产出 × 种数，耗电也按 × 种数走
+        /// （每多一种 = 多一整台队的功率），比例由配置 <c>Mining → KindPowerPercent</c> 调：
+        /// 100% = 完全对齐产出（默认），50% = 每多一种只多半台队的电，0% = 不加。
+        /// 平分模式恒为 1。首周期还不知道种类数时按 1 算。
+        /// </summary>
+        internal static float KindPowerFactor(int entityId, int planetId = -1)
+        {
+            if (!C.MinePerKindFull)
+                return 1f;
+            int n = Find(_kinds, entityId, planetId, 1);
+            if (n < 1)
+                n = 1;
+            return 1f + (n - 1) * Mathf.Clamp01(C.KindPowerPercent / 100f);
+        }
+
+        /// <summary>上一周期参与分配的种类数（矿种 + 海洋），面板与耗电用。</summary>
+        internal static int KindCount(int entityId, int planetId = -1)
+        {
+            int n = Find(_kinds, entityId, planetId, 0);
+            return n < 1 ? 1 : n;
         }
 
         /// <summary>上一帧的供电比例（0~1，1 = 电量充足按满速产出）。面板用来标「限流」。</summary>
@@ -481,17 +530,29 @@ namespace LogisticsHub
             if (totalKinds == 0)
                 return 0;
 
-            // 【0.9.84】perKind 用**整除**（原 ceil）：ceil 会让前几种各多拿 1 个，
-            // 累积起来刚好把 cap 吃光，排在 list 末尾的那几种（星环的深层熔岩 / 辉银矿、
-            // 以及最后单独结算的海洋）就一直是 0。
-            // 例：cap=68、11 份 → ceil 得 7（10 种先拿走 70，第 11 种 −2 → 0）；
-            //     整除得 6（11 × 6 = 66，每种都有）。
-            int perKind = Mathf.Max(1, cap / totalKinds);
+            // 【0.9.57】记下本轮种类数（含海洋），下一周期的采矿耗电按它乘：
+            // 每种吃满模式下产出 × 种数，耗电也 × 种数（比例可通过配置 KindPowerPercent 调）。
+            _kinds[StationKey.Of(factory, sc.entityId)] = totalKinds;
+
+            // 【0.9.56】两种分配模式（C.MinePerKindFull，cfg：Mining → PerKindFullSpeed）：
+            //
+            //   · 每种吃满（默认，玩家要求）：perKind = cap。面板「每秒 N 个」是**每种**
+            //     各自的额度，10 种矿就是每种都跑满 N 个/s，总产出 = N × 种数。
+            //     额度互不挤占，某种满仓也只是它自己这轮拿不到，别的矿照常满速。
+            //
+            //   · 总量平分（0.9.84~0.9.55 老行为）：perKind = cap / 种数（整除）。
+            //     ceil 会让前几种各多拿 1 个，累积起来刚好把 cap 吃光，排在 list 末尾的
+            //     那几种（星环的深层熔岩 / 辉银矿、以及最后单独结算的海洋）就一直是 0。
+            //     例：cap=68、11 份 → ceil 得 7（10 种先拿走 70，第 11 种 −2 → 0）；
+            //         整除得 6（11 × 6 = 66，每种都有）。
+            int perKind = C.MinePerKindFull
+                ? cap
+                : Mathf.Max(1, cap / totalKinds);
             int taken = 0;
 
             if (list != null)
             {
-                for (int k = 0; k < list.Count && taken < cap; k++)
+                for (int k = 0; k < list.Count; k++)
                 {
                     int vi = list[k];
                     if (vi <= 0 || vi >= pool.Length)
@@ -504,7 +565,10 @@ namespace LogisticsHub
                     if (!seen.Add(v.productId))
                         continue;                                  // 这一轮已经取过这个矿种
 
-                    int n = Mathf.Min(perKind, cap - taken);
+                    // 平分模式：全局额度 cap 用完就停；每种吃满模式：各拿各的 perKind。
+                    int n = C.MinePerKindFull ? perKind : Mathf.Min(perKind, cap - taken);
+                    if (n <= 0)
+                        break;
                     for (int q = 0; q < n; q++)
                     {
                         if (!Store(sc, v.productId, 1))
@@ -527,9 +591,10 @@ namespace LogisticsHub
             // 海洋：取之不尽，不扣储量。抽水站也是这么干的（Water 分支不碰 veinPool）。
             // 只写「已有的海洋卡槽」——不走 Store 的「找空槽新建」兜底，
             // 否则水一旦把卡槽灌满，就会继续往外溢、把剩下所有空格都填成水。
-            if (hasOcean && taken < cap)
+            // 每种吃满模式：海洋也算「一种」，同样拿全额 perKind（取之不尽，不挤占矿脉额度）。
+            if (hasOcean)
             {
-                int n = Mathf.Min(perKind, cap - taken);
+                int n = C.MinePerKindFull ? perKind : Mathf.Min(perKind, cap - taken);
                 for (int q = 0; q < n; q++)
                     if (!StoreExisting(sc, ocean, 1))
                         return taken;
@@ -579,6 +644,7 @@ namespace LogisticsHub
             Prune(_powerAcc, entityId);
             Prune(_limLog, entityId);
             Prune(_idle, entityId);
+            Prune(_kinds, entityId);
             _noSlot.Remove(entityId);
         }
 

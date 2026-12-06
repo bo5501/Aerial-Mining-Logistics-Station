@@ -10,7 +10,7 @@ namespace LogisticsHub
     {
         public const string Guid = "com.psd.logisticshub";
         public const string Name = "空中采矿机物流运输站";
-        public const string Version = "0.9.55";
+        public const string Version = "0.9.56";
 
         // ---- id 分配（避开「星际能量枢纽塔」666/8000/300 与本体重载区间）----
         public const int ModelId = 673;
@@ -243,6 +243,21 @@ namespace LogisticsHub
         public static int MineMachineBase = 3;
         /// <summary>「矿物利用」每升一级增加的台数。</summary>
         public static int MineMachinePerTechLevel = 1;
+        /// <summary>
+        /// 【0.9.56】多种矿物的分配模式（true = 每种吃满，false = 总量平分）。
+        ///
+        /// true（默认，玩家要求）：面板上的「每秒 N 个」是**每种矿物**各自的额度，
+        /// 10 种矿就是每种都跑满 N 个/s，总产出 = N × 种数 —— 额度之间互不挤占，
+        /// 也不会再出现「某种矿满仓了，它的份额白浪费」。
+        /// false（0.9.84~0.9.55 的老行为）：总量 N 个/s 平摊给所有种类。
+        /// </summary>
+        public static bool MinePerKindFull = true;
+        /// <summary>
+        /// 【0.9.57】每种吃满模式下，耗电随种数增长的百分比。
+        /// 30（默认，玩家定档）= 每多一种多收 30% 的电：13 种时系数 = 1 + 12×0.3 = 4.6；
+        /// 100 = 完全对齐产出；0 = 每种吃满但不加电（0.9.56 行为）。
+        /// </summary>
+        public static float KindPowerPercent = 30f;
         /// <summary>
         /// 每台机的耗电（MW）= 原版大型采矿机 300% 的标称功率 2.94 × 3² = 26.46 MW。
         /// 只有三分之一功率会从「待机功率」里扣回来，这里直接取标称值当口径。

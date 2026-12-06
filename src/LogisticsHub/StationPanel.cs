@@ -1500,8 +1500,11 @@ namespace LogisticsHub
                 // 供电不足时原版会把产出按比例压下去，这里用暖色标出来，玩家一眼知道该补电。
                 bool idle = on && StationMiner.IsIdle(sc.entityId);
                 bool limited = on && !idle && StationMiner.SupplyRatio(sc.entityId) < 0.98f;
+                // 【0.9.56】每种吃满模式下「N 个 / 1s」是每种矿物各自的额度（总产出 = N × 种数），
+                // 加「每种」前缀防止误读成总量；平分模式维持原样。
                 _drill.text = on
-                    ? StationMiner.CycleCap(sc.entityId) + " 个 / " + C.MinePeriod.ToString("0.#") +
+                    ? (C.MinePerKindFull ? "每种" : "") + StationMiner.CycleCap(sc.entityId) +
+                      " 个 / " + C.MinePeriod.ToString("0.#") +
                       "s · " + StationMiner.MachineCount() + "台 · " +
                       StationMiner.MiningPowerMw(sc.entityId).ToString("0") + "MW" +
                       (idle ? " · 待机" : limited ? " · 限流" : "")
