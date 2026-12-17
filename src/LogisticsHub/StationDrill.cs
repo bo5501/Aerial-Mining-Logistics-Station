@@ -63,6 +63,13 @@ namespace LogisticsHub
         /// </para>
         /// </summary>
         private static readonly Dictionary<long, long> _slotSig = new Dictionary<long, long>();
+        /// <summary>
+        /// 每个站右列自动格上一次对齐的「本星球资源集合」签名（见 <see cref="SyncVeinSlots"/>）。
+        /// 签名变了 = 星球上的矿种换过（矿脉重构 / 某种矿被挖光），需要清旧格、补新矿种。
+        /// </summary>
+        private static readonly Dictionary<long, int> _resSig = new Dictionary<long, int>();
+        /// <summary>矿脉重置后自动格重排的节流计时器（1 s 一轮）。</summary>
+        private static readonly Dictionary<long, float> _resAcc = new Dictionary<long, float>();
         /// <summary>地热充能的余数累加器 —— 每帧的功率×dt 远小于 1 J 之外，不累加会全被截断成 0。</summary>
         private static readonly Dictionary<long, double> _geoAcc = new Dictionary<long, double>();
         private static bool _failed;
@@ -242,7 +249,12 @@ namespace LogisticsHub
                 // 只要右列还有空槽，就把海洋资源补进去（绝不覆盖已有物品）。
                 EnsureOceanSlot(factory, sc, key, dt);
 
-                // ---- 3c) 发货诊断（20 s 一轮，每站最多 3 条）----
+                // ---- 3c) 矿脉重置后的自动格重排（1 s 一轮）----
+                // 矿脉重构（星球再生矿物）会把整颗星的矿种换掉：右列旧矿种的格子还占着，
+                // 新矿种没有卡槽就永远采不出来。详见 SyncVeinSlots 注释。
+                SyncVeinSlots(factory, sc, key, dt);
+
+                // ---- 3d) 发货诊断（20 s 一轮，每站最多 3 条）----
                 // 「站里有货、别处有需求，却一单都派不出去」时把关键数字打出来：
                 // 原版派单要同时满足「配对表里有这一对」「本站有空闲运输机/货船」「电量过线」，
                 // 少任何一条都表现成「不发货」，光看面板看不出来。
@@ -271,6 +283,8 @@ namespace LogisticsHub
             Prune(_capNow, entityId);
             Prune(_fillPlaced, entityId);
             Prune(_slotSig, entityId);
+            Prune(_resSig, entityId);
+            Prune(_resAcc, entityId);
             Prune(_geoAcc, entityId);
             Prune(_diagAcc, entityId);
             Prune(_diagN, entityId);
@@ -1068,6 +1082,204 @@ namespace LogisticsHub
                 // 新格子在远程配对表里还不存在，必须让物流重建一次，否则这一格永远不参与派单
                 MarkSlotsChanged(sc, key, "海洋格补配（站 id=" + sc.id + "）");
                 return;
+            }
+        }
+
+        /// <summary>
+        /// 矿脉被整体重置（星球再生矿物等 MOD 的「矿脉重构」）时，作废该行星的矿产统计缓存
+        /// （<see cref="_stats"/> 有 1.5 s 节流，不主动清的话面板会短暂显示旧矿种）。
+        /// 返回是否真的清掉了缓存。自动格的重排由 <see cref="SyncVeinSlots"/> 按资源签名完成。
+        /// </summary>
+        public static bool OnPlanetVeinsChanged(int planetId)
+        {
+            if (_stats == null || _statsPlanet != planetId)
+                return false;
+            _stats = null;
+            _statsAt = -99f;
+            return true;
+        }
+
+        /// <summary>
+        /// 矿脉重置后的自动格对账（1 s 一轮，与 <see cref="EnsureOceanSlot"/> 解耦）。
+        ///
+        /// <para><b>必须做的原因</b>：同伴 MOD（星球再生矿物 / SpaceTimeResonanceCore）的矿脉重构
+        /// 会把整颗星的矿种换掉，而本站右列自动格里还留着旧矿种：</para>
+        ///   · 旧矿种的格子（货量为 0 的）永远等不到产出，新矿种又没有卡槽 ——
+        ///     <c>StationMiner.MineMixed</c> 只采「站里真有卡槽」的矿，于是新矿全部采不出来；
+        ///   · <see cref="AutoFill"/> 是一次性的（<c>_filled</c> 成功后就再也不跑），
+        ///     所以矿种换了它不会自己重配。
+        ///
+        /// <para><b>做法</b>：按本星球当前资源集合（<see cref="PlanetVeins"/>）算一个无序签名，
+        /// 签名变了就：</para>
+        /// <list type="number">
+        ///   <item>把「本星已没有这种资源、货量 0、无订单、玩家没改过供需」的右列格清空；</item>
+        ///   <item>旧矿还有库存的格子不动（不能吞玩家的货），若因此没空格，就把右列临时加长
+        ///         （<see cref="StationSlots.EnsureCapacity"/>，硬上限 40 格）给新矿种让位；</item>
+        ///   <item>调 <see cref="AutoFill"/> 把新矿种补进空格；没配齐就交回 0.5 s 重试那条路。</item>
+        /// </list>
+        /// <para>天然气体的自动格（<c>planet.gasItems</c>）不算失效，不会被清。</para>
+        /// </summary>
+        private static void SyncVeinSlots(PlanetFactory factory, StationComponent sc, long key, float dt)
+        {
+            float acc;
+            _resAcc.TryGetValue(key, out acc);
+            acc += dt;
+            if (acc < 1f)
+            {
+                _resAcc[key] = acc;
+                return;
+            }
+            _resAcc[key] = 0f;
+
+            List<int> items = PlanetVeins(factory);
+            if (items == null)
+                return;
+
+            int sig = ItemSetSignature(items);
+            int prev;
+            bool have = _resSig.TryGetValue(key, out prev);
+            bool changed = !have || prev != sig;
+
+            int cleared = ClearStaleAutoSlots(factory, sc, items);
+            if (cleared > 0)
+            {
+                Plugin.Log.LogInfo("矿脉变化: 站 id=" + sc.id + " 清理 " + cleared +
+                                   " 个已失效的自动格（本星球已没有这些资源，货量为 0）");
+                MarkSlotsChanged(sc, key, "矿脉变化清理失效自动格（站 id=" + sc.id + "）");
+            }
+
+            if (!changed && cleared <= 0)
+                return;
+
+            _resSig[key] = sig;
+
+            int grown = 0;
+            if (changed && have)
+            {
+                // 旧矿种还压着库存的格子不能动 —— 给右列加长，让新矿种有格可放。
+                int stuck = CountStuckAutoSlots(factory, sc, items);
+                if (stuck > 0 && sc.storage != null)
+                {
+                    int before = sc.storage.Length;
+                    if (StationSlots.EnsureCapacity(sc, before + stuck))
+                    {
+                        grown = sc.storage.Length - before;
+                        MarkSlotsChanged(sc, key, "矿脉变化右列加长（站 id=" + sc.id + "，" +
+                                                  before + "→" + sc.storage.Length + " 格）");
+                    }
+                }
+            }
+
+            // AutoFill 只往空格补当前资源、按需加长右列、跳过已有格；配完返回 true。
+            bool ok = AutoFill(factory, sc, key);
+            if (ok)
+                _filled[key] = true;
+            else
+                _filled[key] = false;       // 没配齐：交回 Tick 的 0.5 s 重试路径（等空槽/等库存发完）
+
+            if (changed && have)
+            {
+                int used = 0;
+                if (sc.storage != null)
+                    for (int i = Mathf.Clamp(C.AutoSlotStart, 0, sc.storage.Length); i < sc.storage.Length; i++)
+                        if (sc.storage[i].itemId > 0) used++;
+                Plugin.Log.LogInfo("矿脉变化: 站 id=" + sc.id + " 本星球资源 " + items.Count +
+                                   " 种 → 自动格重排（现存 " + used + " 格" +
+                                   (cleared > 0 ? "，清失效 " + cleared : "") +
+                                   (grown > 0 ? "，右列加长 " + grown : "") +
+                                   (ok ? "" : "，尚未配齐，继续重试") + "）");
+            }
+        }
+
+        /// <summary>本星球当前资源 / 有效大气里有没有这个物品（决定右列自动格是否保留）。</summary>
+        private static bool IsPlanetResource(PlanetData pd, List<int> items, int itemId)
+        {
+            if (itemId <= 0)
+                return false;
+            if (items != null)
+                for (int i = 0; i < items.Count; i++)
+                    if (items[i] == itemId)
+                        return true;
+            if (pd != null && pd.gasItems != null)
+            {
+                int len = pd.gasSpeeds != null ? Mathf.Min(pd.gasItems.Length, pd.gasSpeeds.Length)
+                                               : pd.gasItems.Length;
+                for (int i = 0; i < len; i++)
+                    if (pd.gasItems[i] == itemId && (pd.gasSpeeds == null || pd.gasSpeeds[i] > 0f))
+                        return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 这是不是一个「本星已无此资源」的自动格：供给格、玩家没设保留策略、物品既不在当前
+        /// 矿脉/海洋/原油里也不是大气气体。玩家手动改成需求/仓储的格子一律不碰。
+        /// </summary>
+        private static bool IsStaleAutoSlot(PlanetData pd, List<int> items, StationStore s)
+        {
+            if (s.itemId <= 0 || s.keepMode > 0)
+                return false;
+            if (s.localLogic != ELogisticStorage.Supply && s.remoteLogic != ELogisticStorage.Supply)
+                return false;
+            return !IsPlanetResource(pd, items, s.itemId);
+        }
+
+        /// <summary>清空右列里「已失效且彻底空掉」的自动格（货量/在制/订单全为 0），返回清了几格。</summary>
+        private static int ClearStaleAutoSlots(PlanetFactory factory, StationComponent sc, List<int> items)
+        {
+            StationStore[] st = sc != null ? sc.storage : null;
+            if (st == null || st.Length <= C.AutoSlotStart)
+                return 0;
+            PlanetData pd = factory != null ? factory.planet : null;
+            int from = Mathf.Clamp(C.AutoSlotStart, 0, st.Length);
+            int cleared = 0;
+            for (int i = from; i < st.Length; i++)
+            {
+                StationStore s = st[i];
+                if (!IsStaleAutoSlot(pd, items, s))
+                    continue;
+                if (s.count > 0 || s.inc > 0 || s.localOrder > 0 || s.remoteOrder > 0)
+                    continue;                       // 还有货 / 在制 / 在途：不动，等它走完
+                st[i] = new StationStore(0, 0, 0, 0, 0, s.max,
+                                         ELogisticStorage.None, ELogisticStorage.None);
+                cleared++;
+            }
+            return cleared;
+        }
+
+        /// <summary>右列里「已失效但还压着库存/订单」的格数（给它们腾位置用）。</summary>
+        private static int CountStuckAutoSlots(PlanetFactory factory, StationComponent sc, List<int> items)
+        {
+            StationStore[] st = sc != null ? sc.storage : null;
+            if (st == null || st.Length <= C.AutoSlotStart)
+                return 0;
+            PlanetData pd = factory != null ? factory.planet : null;
+            int from = Mathf.Clamp(C.AutoSlotStart, 0, st.Length);
+            int n = 0;
+            for (int i = from; i < st.Length; i++)
+            {
+                StationStore s = st[i];
+                if (!IsStaleAutoSlot(pd, items, s))
+                    continue;
+                if (s.count > 0 || s.inc > 0 || s.localOrder > 0 || s.remoteOrder > 0)
+                    n++;
+            }
+            return n;
+        }
+
+        /// <summary>资源集合的无序签名（顺序会随储量排序变，不能参与哈希）。</summary>
+        private static int ItemSetSignature(List<int> items)
+        {
+            if (items == null || items.Count == 0)
+                return 0;
+            var sorted = new List<int>(items);
+            sorted.Sort();
+            unchecked
+            {
+                int h = 17;
+                for (int i = 0; i < sorted.Count; i++)
+                    h = h * 31 + sorted[i];
+                return h;
             }
         }
 

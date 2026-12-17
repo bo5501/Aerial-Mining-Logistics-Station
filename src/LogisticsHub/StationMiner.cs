@@ -24,6 +24,11 @@ namespace LogisticsHub
     internal static class StationMiner
     {
         private static readonly Dictionary<long, List<int>> _veins = new Dictionary<long, List<int>>();
+        /// <summary>
+        /// 与 <see cref="_veins"/> 配套的「矿脉池指纹」（见 <see cref="VeinSignature"/>）。
+        /// 指纹变了 = 星球上的矿脉被整体换过（矿脉重构 / 别家 MOD 重置），旧索引表作废重扫。
+        /// </summary>
+        private static readonly Dictionary<long, int> _veinSig = new Dictionary<long, int>();
         /// <summary>每个站自己的结算计时器。用全局计时器会导致多站并存时只有循环里第一个站能吸到矿。</summary>
         private static readonly Dictionary<long, float> _acc = new Dictionary<long, float>();
         private static bool _failed;
@@ -638,6 +643,7 @@ namespace LogisticsHub
         public static void Forget(int entityId)
         {
             Prune(_veins, entityId);
+            Prune(_veinSig, entityId);
             Prune(_acc, entityId);
             Prune(_costAcc, entityId);
             Prune(_supply, entityId);
@@ -646,6 +652,39 @@ namespace LogisticsHub
             Prune(_idle, entityId);
             Prune(_kinds, entityId);
             _noSlot.Remove(entityId);
+        }
+
+        /// <summary>
+        /// 矿脉被整体重置（星球再生矿物等 MOD 的「矿脉重构」）时，作废该行星上所有站的
+        /// 矿脉索引缓存：旧下标在新池里要么指向别的矿、要么已经不存在。
+        ///
+        /// 返回是否真的清掉了东西（用于日志判断：读档 / 没站的星球返回 false）。
+        /// 由 <see cref="VeinResetCompat"/> 调（<c>RecalculateAllVeinGroups</c> 后缀）。
+        /// </summary>
+        public static bool OnPlanetVeinsChanged(int planetId)
+        {
+            bool any = false;
+            if (_veins.Count > 0)
+            {
+                _pruneKeys.Clear();
+                foreach (long k in _veins.Keys)
+                    if (StationKey.Planet(k) == planetId)
+                        _pruneKeys.Add(k);
+                for (int i = 0; i < _pruneKeys.Count; i++)
+                {
+                    _veins.Remove(_pruneKeys[i]);
+                    _veinSig.Remove(_pruneKeys[i]);
+                    any = true;
+                }
+                _pruneKeys.Clear();
+            }
+            // 消耗余数按矿脉下标记账，池子换了以后下标意义已变：一并清空（事件级，很少发生）。
+            if (_costAcc.Count > 0)
+            {
+                _costAcc.Clear();
+                any = true;
+            }
+            return any;
         }
 
         /// <summary>【0.9.48】按实体号清掉所有行星里的这条缓存（拆站时调用）。</summary>
@@ -685,13 +724,51 @@ namespace LogisticsHub
         /// </summary>
         private static List<int> GetVeins(PlanetFactory factory, long key, Vector3 pos)
         {
+            int sig = VeinSignature(factory);
             List<int> list;
-            if (_veins.TryGetValue(key, out list) && HasOre(factory, list))
+            int oldSig;
+            if (_veins.TryGetValue(key, out list) &&
+                _veinSig.TryGetValue(key, out oldSig) && oldSig == sig &&
+                HasOre(factory, list))
                 return list;
 
             list = Collect(factory, pos);
             _veins[key] = list;
+            _veinSig[key] = sig;
             return list;
+        }
+
+        /// <summary>
+        /// 矿脉池「身份指纹」：类型 + 产物 + 位置，**不含储量**。
+        ///
+        /// 为什么不能含储量：本站采矿、再生 MOD 的回填每秒都在改 <c>amount</c>，
+        /// 含进去等于每秒作废一次缓存。而矿脉重构换的是矿种 / 位置 / 下标，
+        /// 这几个字段一定变 —— 所以用它当「矿脉被重置过」的判据。
+        /// 这是 <see cref="VeinResetCompat"/> 之外的兜底：就算有 MOD 直接改 pool
+        /// 而不调 <c>RecalculateAllVeinGroups</c>，下一轮采矿也会自己发现并重扫。
+        /// </summary>
+        private static int VeinSignature(PlanetFactory factory)
+        {
+            VeinData[] pool = factory.veinPool;
+            if (pool == null)
+                return 0;
+            int limit = Mathf.Min(factory.veinCursor, pool.Length);
+            unchecked
+            {
+                int h = (int)2166136261;
+                h = (h ^ limit) * 16777619;
+                for (int i = 1; i < limit; i++)
+                {
+                    VeinData v = pool[i];
+                    if (v.id != i)
+                        continue;
+                    h = (h ^ ((int)v.type * 397 ^ v.productId)) * 16777619;
+                    h = (h ^ v.pos.x.GetHashCode()) * 16777619;
+                    h = (h ^ v.pos.y.GetHashCode()) * 16777619;
+                    h = (h ^ v.pos.z.GetHashCode()) * 16777619;
+                }
+                return h;
+            }
         }
 
         private static List<int> Collect(PlanetFactory factory, Vector3 pos)
