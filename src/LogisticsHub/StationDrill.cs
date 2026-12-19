@@ -1364,6 +1364,17 @@ namespace LogisticsHub
             float s = 1f;
             try
             {
+                // 【0.9.58】熔岩星球（waterItemId == -1，原版 UIPlanetDetail 里显示「熔岩」的
+                // 就是这一种）：原版 CalculateGeothermalStrength 只有它走「按地形高度采样」的
+                // 分支 —— 因为条件写的是 waterItemId == -1；其它星球（水 / 冰 / 沙漠，乃至
+                // 冰川 -2）waterItemId != -1 都会直接落到 else 分支返回 3.0。
+                // 结果熔岩星只有贴着岩浆海的低地才量得到高热度，高地读数只有 0.5 左右，
+                // 达不到 GeoSelfPowerMin（1.05）→ 不接电网就不发电、钻孔也不转。
+                // 玩家要求熔岩星不必建在岩浆上：整颗星本来就是熔岩热源，直接按满强度 3.0 算，
+                // 与其它星球的待遇一致（面板 / 发电 / 采矿加成全部走同一个返回值）。
+                PlanetData pd = factory != null ? factory.planet : null;
+                if (pd != null && pd.waterItemId == -1)
+                    return C.GeoMaxStrength;
                 if (factory.powerSystem != null)
                     s = factory.powerSystem.CalculateGeothermalStrength(pos, rot, 0);
             }
